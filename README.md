@@ -1,8 +1,21 @@
-# ATK-DNESP32S3-BOX2-WIFI 通用驱动与硬件测试
+# ATK-DNESP32S3-BOX2-WIFI Codex 事件面板
 
-工程分为根目录下可复用的 ESP-IDF 驱动组件 `driver` 和独立的硬件测试应用 `main`，适配
-`xiaozhi-esp32` PR #954 中的 `ATK-DNESP32S3-BOX2-WIFI`。驱动不依赖测试面板、提示音、
-Wi-Fi 扫描或临时测试文件，可以直接复制到其他 ESP-IDF 工程使用。
+当前项目默认启动 Codex 公开事件面板。BOX2 通过 2.4 GHz Wi-Fi 独立获取数据，首页显示公开重置预测、最新一条已发布的重置公告和服务状态。时间显示为北京时间，个人账号和额度不参与采集。
+
+## 面板使用
+
+1. 在项目根目录使用 ESP-IDF 6.0.2 构建，再按下方步骤通过 USB 烧录。
+2. 首次启动时，用手机连接屏幕上显示的 `BOX2-Setup-XXXX` 热点，输入屏幕上的热点密码。
+3. 用浏览器打开 [http://192.168.4.1](http://192.168.4.1)，提交家里的 2.4 GHz Wi-Fi 名称和密码。等 BOX2 连入后，配置会保存，热点会关闭。
+4. 已保存的网络连续 45 秒无法连接时，BOX2 会自动重新开启配网热点。
+
+预测和时间线默认每 2 分钟刷新，服务状态每 5 分钟刷新。同步失败或断网时保留最近数据并显示状态。底部显示当前北京时间。设备静止 5 分钟后关闭屏幕背光，移动设备可唤醒，息屏期间联网同步继续运行。数据来源 [codex-reset.com](https://codex-reset.com/)，接口约定见 [开发者文档](https://codex-reset.com/developers)。
+
+首页公告以第三方标记为已公告的最新重置事件为准。
+
+## 驱动和硬件诊断
+
+项目包含可复用 ESP-IDF 驱动组件 `driver`。原有硬件诊断使用相同驱动，在 `idf.py menuconfig` → **BOX2 application** 中启用 **Run the hardware diagnostics instead of the Codex monitor** 后重新构建。以下硬件自检、测试提示音和串口输出适用于诊断模式。
 
 ## 驱动库调用
 
@@ -60,7 +73,7 @@ TF 卡使用 SPI3：SCLK GPIO17、MOSI GPIO16、MISO GPIO18、CS GPIO15，测试
 
 ## 编译与烧录
 
-本工程仅使用 ESP-IDF 6.0.2，并已完成完整编译验证。
+本工程使用 ESP-IDF 6.0.2。
 工程目标是 ESP32-S3 N16R8：16 MB Flash、8 MB OPI PSRAM，控制台使用 USB Serial/JTAG。
 `sdkconfig.defaults` 已将默认构建目标设为 `esp32s3`。
 
@@ -86,8 +99,10 @@ idf.py build
 构建过程会自动完成以下工作：
 
 1. 从 `sdkconfig.defaults` 选择 ESP32-S3 并生成 `sdkconfig`。
-2. 根据 `driver/idf_component.yml` 解析并下载 `espressif/esp_codec_dev`，同时生成 `dependencies.lock`。
+2. 根据组件清单下载 `espressif/esp_codec_dev` 和 `espressif/cjson`，同时生成 `dependencies.lock`。
 3. 在 `build` 中生成 Bootloader、分区表和应用固件。
+
+已有 `sdkconfig` 的环境请在分区表中选择 **Single factory app (large)**。从干净配置构建时会读取 `sdkconfig.defaults`。
 
 成功时最后会出现 `Project build complete`。主要输出为：
 
@@ -95,7 +110,7 @@ idf.py build
 |---|---:|---|
 | `build/bootloader/bootloader.bin` | `0x0` | 启动加载程序 |
 | `build/partition_table/partition-table.bin` | `0x8000` | Flash 分区表 |
-| `build/esp32_box2.bin` | `0x10000` | 测试应用程序 |
+| `build/esp32_box2.bin` | `0x10000` | 应用程序 |
 
 ### 3. 查找串口并烧录
 
@@ -188,47 +203,11 @@ idf.py fullclean
 
 ## 主要文件
 
-- `driver/*.h`：稳定的公开 API 和板级配置
-- `driver/*.c`：音频、板级 IO、LCD、运动和存储驱动实现
-- `main/hardware_test_utils.c`：提示音、麦克风峰值和 TF 卡读写测试
-- `main/hardware_test_screen.c`：测试专用色条和实时状态面板
-- `main/main.c`：启动自检、Wi-Fi 扫描和交互循环
-
-## 干净源码目录
-
-本工程交付时只保留下面这些源码和可复现配置：
-
-```text
-esp32_box2/
-├─ .gitignore
-├─ CMakeLists.txt
-├─ README.md
-├─ sdkconfig.defaults
-├─ driver/
-│  ├─ CMakeLists.txt
-│  ├─ idf_component.yml
-│  ├─ box2.h
-│  ├─ box2_config.h
-│  ├─ box2_board.c
-│  ├─ box2_board.h
-│  ├─ box2_audio.c
-│  ├─ box2_audio.h
-│  ├─ box2_motion.c
-│  ├─ box2_motion.h
-│  ├─ box2_storage.c
-│  ├─ box2_storage.h
-│  ├─ box2_lcd.c
-│  └─ box2_lcd.h
-└─ main/
-   ├─ CMakeLists.txt
-   ├─ main.c
-   ├─ hardware_test_utils.c
-   ├─ hardware_test_utils.h
-   ├─ hardware_test_screen.c
-   └─ hardware_test_screen.h
-```
-
-`build/`、`managed_components/`、`sdkconfig` 和 `dependencies.lock` 都是构建时自动生成的内容，
-不属于源码交付物。
+- `main/monitor_main.c` 处理按键、显示刷新和自动息屏。
+- `main/monitor_screen.c` 绘制 240×320 中文界面。内置字体授权见 `main/monitor_font_licenses.txt`。
+- `main/monitor_feed.c` 和 `main/monitor_parse.c` 负责 HTTPS 拉取、数据解析和缓存。
+- `main/monitor_wifi.c` 和 `main/monitor_setup.html` 提供手机配网。
+- `main/main.c`、`main/hardware_test_*.c` 实现原有硬件诊断。
+- `driver/` 提供屏幕、板级 IO、音频、运动和存储驱动。
 
 硬件定义来源：[xiaozhi-esp32 PR #954](https://github.com/78/xiaozhi-esp32/pull/954/changes)。

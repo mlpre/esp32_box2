@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BOX2 Wi-Fi 配置</title>
+<style>
+:root{color-scheme:dark;font:16px system-ui,sans-serif;background:#0a101c;color:#eef5ff}
+body{margin:0;padding:8vh 20px}
+main{box-sizing:border-box;max-width:420px;margin:auto;padding:28px;border:1px solid #2b3950;border-radius:22px;background:#141e30}
+p{line-height:1.55;color:#b3c3d8}
+h1{font-size:26px;margin:6px 0 12px}
+strong{color:#66edce}
+label{display:block;margin:18px 0 8px}
+input,button{box-sizing:border-box;width:100%;border-radius:10px;padding:12px;font:inherit}
+input{background:#0a101c;color:#eef5ff;border:1px solid #3d516c}
+button{margin-top:22px;background:#66edce;color:#082320;border:0;font-weight:700}
+button:disabled{opacity:.55}
+#result:empty{display:none}
+</style>
+<main>
+<strong>BOX2 · Codex 事件</strong><h1>连接家庭 Wi-Fi</h1>
+<p>输入 2.4 GHz 网络的名称和密码。连接进度会显示在 BOX2 屏幕上。</p>
+<form id="setup">
+<label for="ssid">网络名称</label><input id="ssid" required maxlength="32" autocomplete="off">
+<label for="password">密码（开放网络可留空）</label><input id="password" type="password" maxlength="63" autocomplete="off">
+<button type="submit">连接 Wi-Fi</button>
+</form><p id="result" role="status"></p>
+</main>
+<script>
+const form = document.querySelector('#setup');
+const button = form.querySelector('button');
+const result = document.querySelector('#result');
+form.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  button.disabled = true;
+  try {
+    const response = await fetch('/wifi', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        ssid: document.querySelector('#ssid').value,
+        password: document.querySelector('#password').value
+      })
+    });
+    result.textContent = response.ok
+      ? '已提交，请查看 BOX2。若屏幕提示连接失败，可修改后再次提交。'
+      : '请检查网络名称和密码长度。';
+  } catch {
+    result.textContent = '请确认手机仍连接 BOX2-Setup 热点，再查看 BOX2 屏幕。';
+  } finally {
+    button.disabled = false;
+  }
+});
+</script></html>

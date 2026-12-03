@@ -1,0 +1,5 @@
+menu "BOX2 application"
+    config BOX2_HARDWARE_TEST
+        bool "Run the hardware diagnostics instead of the Codex monitor"
+        default n
+endmenu
