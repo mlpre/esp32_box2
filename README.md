@@ -1,6 +1,34 @@
-# ATK-DNESP32S3-BOX2-WIFI 通用驱动与硬件测试
+# ATK-DNESP32S3-BOX2-WIFI 鱼缸
 
-工程分为根目录下可复用的 ESP-IDF 驱动组件 `driver` 和独立的硬件测试应用 `main`，适配
+默认固件上电后直接进入 240×320 鱼缸。静置时，大鱼巡游，两条小鱼结伴游动，蓝绿色的鱼偶尔钻进水草。
+水里还有橙白条纹的小丑鱼、黄尾蓝吊、水母和海马。水母在上层一鼓一缩，海马在水草旁上下浮动，
+寄居蟹沿缸底走动，会捡落到近处的鱼粮，晃得厉害时则缩进壳里。
+摇动设备时，SC7A20 加速度计带动鱼群、鱼粮、气泡和水草一起漂动，停下后水流逐渐平息。
+
+| 从左到右 | 操作 |
+|---|---|
+| Q（返回箭头） | 打开或收起屏幕上的按键说明 |
+| L（左箭头） | 依次切换日景、黄昏和月夜 |
+| M | 投下六颗鱼粮，鱼群进食后散开 |
+| R（右箭头） | 打开或关闭缸底气泡泵。泵开启时，经过气泡柱的鱼粮下沉得更慢 |
+
+开机时请松开四个键，方便设备标定按键的空闲电平。
+
+在 ESP-IDF 6.0.2 环境中编译并烧录鱼缸，将 `COM3` 换成板子的实际串口：
+
+```powershell
+idf.py -D BOX2_HARDWARE_TEST=OFF -p COM3 flash
+```
+
+要使用下文的硬件测试面板，可切换构建选项：
+
+```powershell
+idf.py -D BOX2_HARDWARE_TEST=ON -p COM3 flash monitor
+```
+
+## 通用驱动与硬件测试
+
+工程分为可复用的 ESP-IDF 驱动组件 `driver` 和应用组件 `main`，后者包含鱼缸和硬件测试，适配
 `xiaozhi-esp32` PR #954 中的 `ATK-DNESP32S3-BOX2-WIFI`。驱动不依赖测试面板、提示音、
 Wi-Fi 扫描或临时测试文件，可以直接复制到其他 ESP-IDF 工程使用。
 
@@ -95,7 +123,7 @@ idf.py build
 |---|---:|---|
 | `build/bootloader/bootloader.bin` | `0x0` | 启动加载程序 |
 | `build/partition_table/partition-table.bin` | `0x8000` | Flash 分区表 |
-| `build/esp32_box2.bin` | `0x10000` | 测试应用程序 |
+| `build/esp32_box2.bin` | `0x10000` | 应用固件 |
 
 ### 3. 查找串口并烧录
 
@@ -155,7 +183,7 @@ idf.py fullclean
 `sdkconfig` 和 `dependencies.lock`；再次执行第 2 步即可恢复。不要删除
 `sdkconfig.defaults` 或 `driver/idf_component.yml`。
 
-## 上电现象和操作
+## 硬件测试模式的上电现象和操作
 
 1. 背光从暗到亮变化，屏幕显示 RGB 色条。
 2. 扬声器播放两段提示音。
@@ -193,6 +221,8 @@ idf.py fullclean
 - `main/hardware_test_utils.c`：提示音、麦克风峰值和 TF 卡读写测试
 - `main/hardware_test_screen.c`：测试专用色条和实时状态面板
 - `main/main.c`：启动自检、Wi-Fi 扫描和交互循环
+- `main/aquarium_app.c`：鱼缸启动、传感器采样和屏幕刷新
+- `main/aquarium.c`：鱼缸绘制和随加速度变化的漂移动画
 
 ## 干净源码目录
 
@@ -221,6 +251,10 @@ esp32_box2/
 │  └─ box2_lcd.h
 └─ main/
    ├─ CMakeLists.txt
+   ├─ aquarium.c
+   ├─ aquarium.h
+   ├─ aquarium_app.c
+   ├─ box2_font5x7.h
    ├─ main.c
    ├─ hardware_test_utils.c
    ├─ hardware_test_utils.h
