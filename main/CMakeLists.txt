@@ -8,8 +8,8 @@ if(hardware_test)
     )
 else()
     idf_component_register(
-        SRCS "aquarium_app.c" "aquarium.c"
+        SRCS "aquarium_app.c" "aquarium.c" "aquarium_motion.c" "aquarium_behavior.c"
         INCLUDE_DIRS "."
-        PRIV_REQUIRES driver esp_timer
+        PRIV_REQUIRES driver esp_timer nvs_flash
     )
 endif()

@@ -23,6 +23,15 @@ enum
     AMBIENT_BUBBLES = 15,
     PUMP_X = 119,
     PUMP_Y = 284,
+    REEF_Y = 231,
+    SPARE_SHELL_X = 151,
+    LURE_X = 119,
+    LURE_Y = 115,
+    JOURNAL_PAGE = AQUARIUM_FISH_COUNT,
+    LAYOUT_PAGE,
+    OBSERVATION_PAGES,
+    Q_LONG_PRESS_FRAMES = 22,
+    Q_DOUBLE_CLICK_FRAMES = 11,
 };
 
 typedef enum
@@ -155,6 +164,20 @@ static void line(uint16_t *frame, point_t a, point_t b, int thickness, uint16_t 
     }
 }
 
+static bool reef_blocks(const aquarium_t *tank, float from_x, float from_y, float to_x, float to_y)
+{
+    // The reef has a 22-by-14 pixel collision ellipse regardless of its decoration.
+    const float x = (from_x - tank->save.reef_x) / 22.0f;
+    const float y = (from_y - REEF_Y) / 14.0f;
+    const float dx = (to_x - from_x) / 22.0f;
+    const float dy = (to_y - from_y) / 14.0f;
+    const float length_squared = dx * dx + dy * dy;
+    const float fraction = length_squared > .01f ? clampf((-x * dx - y * dy) / length_squared, 0, 1) : 0;
+    const float near_x = x + dx * fraction;
+    const float near_y = y + dy * fraction;
+    return near_x * near_x + near_y * near_y < 1.0f;
+}
+
 static uint32_t next_random(uint32_t *seed)
 {
     *seed = *seed * 1664525U + 1013904223U;
@@ -243,19 +266,39 @@ static float bubble_origin(size_t index)
 void aquarium_init(aquarium_t *tank, uint16_t *background)
 {
     *tank = (aquarium_t){.jellyfish = {.x = 174, .y = 54}, .seahorse = {.x = 196, .y = 246},
-                         .crab = {.x = 100, .direction = 1}, .random_seed = 9817};
+                         .crab = {.x = 100, .direction = 1}, .random_seed = 9817,
+                         .save = {.favorite = UINT8_MAX, .reef_x = 119}};
     for (size_t i = 0; i < AQUARIUM_FISH_COUNT; ++i)
     {
         tank->fish[i] = (aquarium_fish_t){.x = (float)styles[i].home_x, .y = (float)styles[i].home_y,
                                           .direction = styles[i].direction,
                                           .heading = (float)styles[i].direction,
                                           .tail_phase = (float)i};
+        tank->minds[i].hunger = .76f - (float)i * .042f;
+        tank->minds[i].decision_in = (float)i * .04f;
     }
     for (size_t i = 0; i < AMBIENT_BUBBLES; ++i)
     {
         tank->bubbles[i] = (aquarium_bubble_t){bubble_origin(i), 39.0f + (float)(i * 16)};
     }
     draw_background(background);
+}
+
+void aquarium_restore(aquarium_t *tank, const aquarium_save_t *save)
+{
+    tank->save = *save;
+    tank->save.favorite = save->favorite < AQUARIUM_FISH_COUNT ? save->favorite : UINT8_MAX;
+    tank->save.reef_style = save->reef_style % 3;
+    tank->save.reef_x = (uint8_t)clampf(save->reef_x, 79, 161);
+    for (size_t i = 0; i < AQUARIUM_FISH_COUNT; ++i)
+    {
+        if (save->preference_mask & (1U << i))
+        {
+            tank->minds[i].food_x = save->food_x[i] + 120.0f;
+            tank->minds[i].food_y = save->food_y[i] * 2.0f;
+            tank->minds[i].food_memory = .50f;
+        }
+    }
 }
 
 bool aquarium_feed(aquarium_t *tank)
@@ -288,13 +331,70 @@ uint8_t aquarium_handle_keys(aquarium_t *tank, uint8_t down, bool valid)
 
     // Each key needs two consecutive matching samples before it changes state.
     const uint8_t stable = (uint8_t)~(down ^ tank->last_key_sample);
-    uint8_t pressed = down & stable & (uint8_t)~tank->held_keys;
+    const uint8_t previous = tank->held_keys;
+    uint8_t pressed = down & stable & (uint8_t)~(previous | AQUARIUM_KEY_Q);
     tank->held_keys = (tank->held_keys & (uint8_t)~stable) | (down & stable);
     tank->last_key_sample = down;
 
-    if (pressed & AQUARIUM_KEY_Q)
+    if (tank->held_keys & AQUARIUM_KEY_Q)
     {
-        tank->help_open = !tank->help_open;
+        if (tank->q_frames < Q_LONG_PRESS_FRAMES && ++tank->q_frames == Q_LONG_PRESS_FRAMES && !tank->observing)
+        {
+            tank->q_click_wait = 0;
+            tank->observing = true;
+            tank->page = tank->save.favorite < AQUARIUM_FISH_COUNT ? tank->save.favorite : 0;
+            pressed |= AQUARIUM_KEY_Q;
+        }
+    }
+    else if (previous & AQUARIUM_KEY_Q)
+    {
+        if (tank->q_frames < Q_LONG_PRESS_FRAMES)
+        {
+            if (tank->observing)
+            {
+                tank->observing = false;
+                pressed |= AQUARIUM_KEY_Q;
+            }
+            else if (tank->q_click_wait != 0)
+            {
+                tank->q_click_wait = 0;
+                aquarium_motion_request_zero(&tank->motion);
+                pressed |= AQUARIUM_KEY_Q;
+            }
+            else
+            {
+                tank->q_click_wait = Q_DOUBLE_CLICK_FRAMES;
+            }
+        }
+        tank->q_frames = 0;
+    }
+    else if (!(down & AQUARIUM_KEY_Q) && tank->q_click_wait != 0 && --tank->q_click_wait == 0)
+    {
+        tank->lure_seconds = tank->lure_seconds > 0 ? 0.0f : 8.0f;
+        pressed |= AQUARIUM_KEY_Q;
+    }
+    if (tank->observing)
+    {
+        if (pressed & AQUARIUM_KEY_L)
+        {
+            tank->page = (tank->page + OBSERVATION_PAGES - 1) % OBSERVATION_PAGES;
+        }
+        if (pressed & AQUARIUM_KEY_R)
+        {
+            tank->page = (tank->page + 1) % OBSERVATION_PAGES;
+        }
+        if (pressed & AQUARIUM_KEY_M)
+        {
+            if (tank->page < AQUARIUM_FISH_COUNT)
+            {
+                tank->save.favorite = tank->page;
+            }
+            else if (tank->page == LAYOUT_PAGE)
+            {
+                tank->save.reef_style = (tank->save.reef_style + 1) % 3;
+            }
+        }
+        return pressed;
     }
     if (pressed & AQUARIUM_KEY_L)
     {
@@ -333,11 +433,22 @@ static void drift(float *position, float *speed, float target, float pull, float
     }
 }
 
-static void update_water(aquarium_t *tank, const float motion[3])
+static void flow_at(const aquarium_t *tank, float x, float y, float *vx, float *vy)
 {
+    // The floor carries the return flow. Pump lift is strongest near the bubble column.
+    const float depth = clampf((y - 170.0f) / 106.0f, 0, 1);
+    const float lift = tank->pump_on ? fmaxf(0.0f, 21.0f - fabsf(x - PUMP_X) * .62f) : 0.0f;
+    *vx = tank->current_x * (1.0f - 1.55f * depth);
+    *vy = tank->current_y * (1.0f - .64f * depth) - lift;
+}
+
+static void update_water(aquarium_t *tank)
+{
+    const float *motion = tank->motion.impulse;
     const float slosh = tank->agitation * 26.0f * sinf(tank->phase * 5.0f);
-    tank->current_x += (-motion[0] * 0.24f + slosh - tank->current_x) * 0.17f;
-    tank->current_y += (motion[1] * 0.20f + slosh * 0.35f - tank->current_y) * 0.17f;
+    const float tilt_x = tank->observing && tank->page == LAYOUT_PAGE ? 0.0f : tank->motion.tilt_x;
+    tank->current_x += (-motion[0] * 0.30f + tilt_x * 75.0f + slosh - tank->current_x) * 0.17f;
+    tank->current_y += (motion[1] * 0.25f + tank->motion.tilt_y * 44.0f + slosh * 0.35f - tank->current_y) * 0.17f;
 
     for (size_t i = 0; i < AQUARIUM_BUBBLE_COUNT; ++i)
     {
@@ -349,10 +460,12 @@ static void update_water(aquarium_t *tank, const float motion[3])
             continue;
         }
         const float origin = bubble_origin(i) + 5.0f * sinf(tank->phase * 3.0f + i);
-        const float velocity = tank->current_x * 0.85f + (origin - bubble->x) * 1.15f;
+        float vx, vy;
+        flow_at(tank, bubble->x, bubble->y, &vx, &vy);
+        const float velocity = vx * 0.85f + (origin - bubble->x) * 1.15f;
         bubble->x = clampf(bubble->x + velocity * frame_seconds, 5, WIDTH - 6);
         const float base_rise = from_pump ? 39.0f : 21.0f;
-        const float rise = clampf(base_rise + (float)(i % 5) * 3.5f - tank->current_y * 0.30f, 9, 72);
+        const float rise = clampf(base_rise + (float)(i % 5) * 3.5f - vy * 0.43f, 9, 72);
         bubble->y -= rise * frame_seconds;
         if (bubble->y < 24)
         {
@@ -362,10 +475,11 @@ static void update_water(aquarium_t *tank, const float motion[3])
     }
 }
 
-static float food_sink_speed(const aquarium_t *tank, float x)
+static float food_sink_speed(const aquarium_t *tank, float x, float y)
 {
-    const float lift = tank->pump_on ? fmaxf(0.0f, 14.0f - fabsf(x - PUMP_X) * 0.52f) : 0.0f;
-    return clampf(25.0f + tank->current_y * 0.55f - lift, -15, 68);
+    float vx, vy;
+    flow_at(tank, x, y, &vx, &vy);
+    return clampf(25.0f + vy * .80f, -15, 68);
 }
 
 static void update_food(aquarium_t *tank)
@@ -378,9 +492,21 @@ static void update_food(aquarium_t *tank)
             continue;
         }
         food->life -= frame_seconds;
-        food->vx += (tank->current_x - food->vx) * 0.22f;
-        food->x = clampf(food->x + food->vx * frame_seconds, 8, WIDTH - 9);
-        food->y = clampf(food->y + food_sink_speed(tank, food->x) * frame_seconds, 21, 278);
+        float vx, vy;
+        flow_at(tank, food->x, food->y, &vx, &vy);
+        food->vx += (vx - food->vx) * 0.22f;
+        const float x = clampf(food->x + food->vx * frame_seconds, 8, WIDTH - 9);
+        const float y = clampf(food->y + clampf(25.0f + vy * .80f, -15, 68) * frame_seconds, 21, 278);
+        if (reef_blocks(tank, x, y, x, y))
+        {
+            const float side = food->x < tank->save.reef_x ? -1.0f : 1.0f;
+            food->x += side * (6.0f + fabsf(food->vx)) * frame_seconds;
+        }
+        else
+        {
+            food->x = x;
+            food->y = y;
+        }
     }
 }
 
@@ -398,8 +524,9 @@ static aquarium_food_t *nearest_food(aquarium_t *tank, const aquarium_fish_t *fi
         const float dx = food->x - fish->x;
         const float dy = food->y - fish->y;
         const float distance = dx * dx + dy * dy;
-        const float notice_range = 62.0f + (food_lifetime - food->life) * 78.0f;
-        if (distance < notice_range * notice_range && distance < best_distance)
+        const float notice_range = fminf(154.0f, 55.0f + (food_lifetime - food->life) * 37.0f);
+        if (distance < notice_range * notice_range && distance < best_distance &&
+            !reef_blocks(tank, fish->x, fish->y, food->x, food->y))
         {
             closest = food;
             best_distance = distance;
@@ -440,15 +567,31 @@ static void update_reef_animals(aquarium_t *tank)
 {
     aquarium_drifter_t *jelly = &tank->jellyfish;
     const float phase = tank->phase;
-    drift(&jelly->x, &jelly->vx, 173.0f + 20.0f * sinf(phase), 2.5f, tank->current_x * 1.95f, 95, 214);
+    float vx, vy;
+    flow_at(tank, jelly->x, jelly->y, &vx, &vy);
+    drift(&jelly->x, &jelly->vx, 173.0f + 20.0f * sinf(phase), 2.5f, vx * 1.95f, 95, 214);
     drift(&jelly->y, &jelly->vy, 54.0f - 9.0f * cosf(phase * 2.0f), 3.0f,
-          tank->current_y * 1.25f, 34, 86);
+          vy * 1.65f, 33, 86);
+    if (tank->pump_on && fabsf(jelly->x - PUMP_X) < 21 && jelly->y < 50)
+    {
+        tank->save.findings |= AQUARIUM_FOUND_JELLY;
+    }
 
     aquarium_drifter_t *horse = &tank->seahorse;
-    drift(&horse->x, &horse->vx, 194.0f + 10.0f * sinf(phase + 1.6f), 4.0f,
-          tank->current_x * 1.20f, 150, 213);
-    drift(&horse->y, &horse->vy, 243.0f + 10.0f * sinf(phase * 2.0f + 2.5f), 4.0f,
-          tank->current_y * 0.85f, 215, 265);
+    flow_at(tank, horse->x, horse->y, &vx, &vy);
+    const float flow = fabsf(vx) + fabsf(vy);
+    tank->clinging = tank->clinging ? flow > 19.0f || tank->agitation > .26f :
+                                     flow > 31.0f || tank->agitation > .43f;
+    const float target_x = tank->clinging ? 208.0f : 194.0f + 10.0f * sinf(phase + 1.6f);
+    const float target_y = tank->clinging ? 250.0f : 243.0f + 10.0f * sinf(phase * 2.0f + 2.5f);
+    const float pull = tank->clinging ? 12.0f : 4.0f;
+    const float grip = tank->clinging ? .15f : 1.0f;
+    drift(&horse->x, &horse->vx, target_x, pull, vx * grip, 150, 213);
+    drift(&horse->y, &horse->vy, target_y, pull, vy * grip, 215, 265);
+    if (tank->clinging && fabsf(horse->x - target_x) + fabsf(horse->y - target_y) < 8)
+    {
+        tank->save.findings |= AQUARIUM_FOUND_CLING;
+    }
 
     aquarium_crab_t *crab = &tank->crab;
     crab->nibble = fmaxf(0.0f, crab->nibble - frame_seconds);
@@ -477,6 +620,16 @@ static void update_reef_animals(aquarium_t *tank)
             crab->direction = scrap->x < crab->x ? -1 : 1;
             scrap->life = 0;
             crab->nibble = 0.6f;
+            tank->save.findings |= AQUARIUM_FOUND_SCRAP;
+        }
+    }
+    else if (!(tank->save.findings & AQUARIUM_FOUND_SHELL) && tank->motion.still_seconds > 4)
+    {
+        target = (float)SPARE_SHELL_X;
+        if (fabsf(crab->x - target) < 8)
+        {
+            tank->save.findings |= AQUARIUM_FOUND_SHELL;
+            crab->nibble = .75f;
         }
     }
     const float speed = clampf((target - crab->x) * 1.3f, -26, 26);
@@ -492,78 +645,228 @@ static void update_reef_animals(aquarium_t *tank)
     }
 }
 
-void aquarium_update(aquarium_t *tank, const int acceleration_mg[3])
+static void update_events(aquarium_t *tank)
 {
-    float motion[3] = {0};
-    if (acceleration_mg)
+    tank->knock_ripple = fmaxf(0, tank->knock_ripple - frame_seconds);
+    tank->lure_seconds = fmaxf(0, tank->lure_seconds - frame_seconds);
+    tank->ink = fmaxf(0, tank->ink - frame_seconds);
+    tank->pearl_glow = fmaxf(0, tank->pearl_glow - frame_seconds);
+    tank->pearl_delay = fmaxf(0, tank->pearl_delay - frame_seconds);
+    if (tank->motion.shake > .40f && tank->octopus > .44f)
     {
-        for (size_t axis = 0; axis < 3; ++axis)
-        {
-            // Follow gravity slowly so only changes in acceleration push the fish.
-            if (!tank->has_gravity)
-            {
-                tank->gravity[axis] = (float)acceleration_mg[axis];
-            }
-            const float delta = (float)acceleration_mg[axis] - tank->gravity[axis];
-            tank->gravity[axis] += delta * 0.045f;
-            motion[axis] = clampf(fabsf(delta) - 35.0f, 0.0f, 700.0f) * copysignf(1.0f, delta);
-        }
-        tank->has_gravity = true;
+        tank->ink = .9f;
+        tank->octopus = .35f;
+    }
+    const bool quiet_night = tank->lighting == AQUARIUM_NIGHT && !tank->pump_on && tank->motion.still_seconds > 7;
+    tank->octopus = clampf(tank->octopus + frame_seconds * (quiet_night ? .54f : -1.85f), 0, 1);
+    if (tank->octopus >= .92f)
+    {
+        tank->save.findings |= AQUARIUM_FOUND_OCTOPUS;
     }
 
-    const float shake = clampf((fabsf(motion[0]) + fabsf(motion[1]) + fabsf(motion[2])) / 650.0f, 0, 1);
-    tank->agitation = fmaxf(shake, tank->agitation * (1.0f - 1.9f * frame_seconds));
+    if (!tank->pearl_active && tank->pearl_delay == 0 && tank->motion.still_seconds > 3)
+    {
+        tank->pearl_active = true;
+        tank->pearl_x = PUMP_X;
+        tank->pearl_y = 278;
+    }
+    if (tank->pearl_active)
+    {
+        float vx, vy;
+        flow_at(tank, tank->pearl_x, tank->pearl_y, &vx, &vy);
+        const float lift = tank->pump_on ? fmaxf(0.0f, 35.0f - fabsf(tank->pearl_x - PUMP_X) * 1.15f) : 0;
+        tank->pearl_x = clampf(tank->pearl_x + vx * frame_seconds, 24, WIDTH - 25);
+        const float surface = tank->pump_on ? 194.0f : 28.0f;
+        tank->pearl_y = clampf(tank->pearl_y + (14.0f + vy - lift) * frame_seconds, surface, 278);
+        if (fabsf(tank->pearl_x - 176) < 13 && fabsf(tank->pearl_y - 212) < 17)
+        {
+            tank->pearl_active = false;
+            tank->pearl_glow = 1.8f;
+            tank->pearl_delay = 6.0f;
+            tank->save.findings |= AQUARIUM_FOUND_PEARL;
+        }
+        else if (tank->pearl_y >= 277 && fabsf(tank->pearl_x - PUMP_X) > 32)
+        {
+            tank->pearl_active = false;
+            tank->pearl_delay = 4.5f;
+        }
+    }
+    if (tank->observing && tank->page == LAYOUT_PAGE)
+    {
+        const int shift = (int)lroundf(tank->motion.tilt_x * 2.0f);
+        tank->save.reef_x = (uint8_t)clampf((float)(tank->save.reef_x + shift), 79, 161);
+    }
+}
+
+static void update_fish(aquarium_t *tank, unsigned i, bool startled)
+{
+    aquarium_fish_t *fish = &tank->fish[i];
+    aquarium_mind_t *mind = &tank->minds[i];
+    const fish_style_t *style = &styles[i];
+    const aquarium_personality_t *personality = &aquarium_personalities[i];
+    const float phase = tank->phase + i * 1.73f;
+    aquarium_food_t *food = nearest_food(tank, fish);
+    const aquarium_fish_t *neighbor = NULL;
+    float neighbor_distance = 90.0f * 90.0f;
+    bool neighbor_feeding = false;
+    for (unsigned j = 0; j < AQUARIUM_FISH_COUNT; ++j)
+    {
+        if (i == j)
+        {
+            continue;
+        }
+        const float dx = tank->fish[j].x - fish->x;
+        const float dy = tank->fish[j].y - fish->y;
+        const float distance = dx * dx + dy * dy;
+        neighbor_feeding |= distance < 94.0f * 94.0f && tank->minds[j].action == AQUARIUM_FORAGE;
+        if (distance < neighbor_distance && !reef_blocks(tank, fish->x, fish->y, tank->fish[j].x, tank->fish[j].y))
+        {
+            neighbor = &tank->fish[j];
+            neighbor_distance = distance;
+        }
+    }
+    const aquarium_fish_t *buddy = personality->buddy >= 0 ? &tank->fish[personality->buddy] : neighbor;
+    const bool light_visible = tank->lure_seconds > .35f &&
+                               fabsf(fish->x - LURE_X) + fabsf(fish->y - LURE_Y) < 125.0f &&
+                               !reef_blocks(tank, fish->x, fish->y, LURE_X, LURE_Y);
+    aquarium_mind_update(tank, i, food != NULL, light_visible, neighbor_feeding, buddy != NULL, startled);
+
+    float target_x, target_y;
+    float pull = 5.0f;
+    swim_target(style, tank->phase, phase, &target_x, &target_y);
+    if (mind->food_memory > .12f && mind->hunger > .43f)
+    {
+        target_x += (mind->food_x - target_x) * mind->food_memory * .65f;
+        target_y += (mind->food_y - target_y) * mind->food_memory * .55f;
+    }
+    switch (mind->action)
+    {
+    case AQUARIUM_FORAGE:
+        if (food)
+        {
+            const float to_food = food->x - fish->x;
+            if (fabsf(to_food) > style->radius * .6f)
+            {
+                fish->direction = to_food < 0 ? -1 : 1;
+            }
+            target_x = food->x - fish->direction * (style->radius * .60f) + food->vx * .28f;
+            target_y = clampf(food->y + food_sink_speed(tank, food->x, food->y) * .35f, 21, 278);
+            pull = 8.0f;
+        }
+        break;
+    case AQUARIUM_HIDE:
+        target_x = (mind->danger_x < 122 ? 61.0f : 186.0f) + (float)(i % 3) * 7.0f;
+        target_y = 239.0f + (float)(i % 3) * 8.0f;
+        pull = 7.0f;
+        break;
+    case AQUARIUM_FOLLOW:
+        if (buddy)
+        {
+            const bool left = personality->buddy >= 0 ? i < (unsigned)personality->buddy : i % 2 != 0;
+            const float side = left ? -1.0f : 1.0f;
+            target_x = buddy->x + side * 22.0f + sinf(phase) * 6.0f;
+            target_y = buddy->y + side * 10.0f;
+        }
+        break;
+    case AQUARIUM_GUARD:
+        target_x = (float)style->home_x;
+        target_y = style->home_y + 12.0f;
+        if (neighbor && neighbor_distance < 39.0f * 39.0f && fabsf(fish->x - target_x) < 24.0f)
+        {
+            target_x += clampf(neighbor->x - target_x, -24, 24);
+            target_y += clampf(neighbor->y - target_y, -17, 17);
+        }
+        break;
+    case AQUARIUM_REST:
+        target_x = (float)style->home_x;
+        target_y = fminf(260.0f, style->home_y + 38.0f);
+        pull = 2.75f;
+        break;
+    case AQUARIUM_INVESTIGATE:
+        target_x = 119.0f + (float)i * 5.0f - 18.0f;
+        target_y = 95.0f + (float)i * 13.0f;
+        pull = 4.0f;
+        break;
+    case AQUARIUM_INSPECT_LIGHT:
+        if (light_visible)
+        {
+            target_x = LURE_X + cosf(phase) * (17.0f + (1.0f - personality->boldness) * 24.0f);
+            target_y = LURE_Y + sinf(phase) * 12.0f;
+            pull = 4.5f;
+        }
+        break;
+    default:
+        if (mind->danger_memory > .1f && fabsf(target_x - mind->danger_x) < 32.0f &&
+            fabsf(target_y - mind->danger_y) < 34.0f)
+        {
+            target_x += copysignf(25.0f * mind->danger_memory, target_x - mind->danger_x);
+        }
+        break;
+    }
+
+    if (reef_blocks(tank, fish->x, fish->y, target_x, target_y))
+    {
+        target_y = fish->y > REEF_Y ? REEF_Y + 25.0f : REEF_Y - 26.0f;
+        target_x = fish->x + clampf(target_x - fish->x, -26, 26);
+    }
+    if ((mind->action != AQUARIUM_FORAGE || !food) && fish->vx * fish->direction < -9.0f)
+    {
+        fish->direction = -fish->direction;
+    }
+    float vx, vy;
+    flow_at(tank, fish->x, fish->y, &vx, &vy);
+    const float surge = tank->agitation * (145.0f + i * 11.0f);
+    const float margin = (float)(style->radius * 2 + 3);
+    drift(&fish->x, &fish->vx, target_x, pull,
+          -tank->motion.impulse[0] * 1.42f + vx * 1.9f + surge * sinf(phase * 5.0f), margin, WIDTH - 1 - margin);
+    drift(&fish->y, &fish->vy, target_y, pull,
+          tank->motion.impulse[1] * 1.42f + vy * 1.3f + surge * cosf(phase * 4.0f), 35, 271);
+    fish->heading += clampf(fish->direction - fish->heading, -.22f, .22f);
+    fish->tail_phase += frame_seconds * (6.5f + fabsf(fish->vx) * .11f + tank->agitation * 4.0f);
+    if (fish->tail_phase >= tau)
+    {
+        fish->tail_phase -= tau;
+    }
+    if (mind->action == AQUARIUM_FORAGE && food && fabsf(food->y - fish->y) < 5.0f &&
+        fabsf(food->x - fish->x - fish->heading * style->radius * .7f) < 8.0f)
+    {
+        aquarium_mind_eat(tank, i, food->x, food->y);
+        food->life = 0;
+    }
+}
+
+void aquarium_update(aquarium_t *tank, const int acceleration_mg[3], bool audio_peak)
+{
+    const bool knock = aquarium_motion_update(&tank->motion, acceleration_mg, audio_peak);
+    const bool startled = tank->motion.shake > .42f && tank->agitation <= .38f;
+    tank->agitation = fmaxf(tank->motion.shake, tank->agitation * (1.0f - 1.9f * frame_seconds));
+    if (knock)
+    {
+        tank->knock_ripple = 1.65f;
+        tank->save.findings |= AQUARIUM_FOUND_KNOCK;
+    }
     tank->phase += 0.65f * frame_seconds;
     if (tank->phase >= tau)
     {
         tank->phase -= tau;
     }
 
-    update_water(tank, motion);
+    update_water(tank);
+    update_events(tank);
     update_food(tank);
-    for (size_t i = 0; i < AQUARIUM_FISH_COUNT; ++i)
+    for (unsigned i = 0; i < AQUARIUM_FISH_COUNT; ++i)
     {
-        aquarium_fish_t *fish = &tank->fish[i];
-        const fish_style_t *style = &styles[i];
-        const float phase = tank->phase + i * 1.73f;
-        const float current = tank->agitation * (200.0f + i * 12.0f);
-        float target_x;
-        float target_y;
-        float pull = 5.0f;
-        swim_target(style, tank->phase, phase, &target_x, &target_y);
-        aquarium_food_t *food = nearest_food(tank, fish);
-        if (food)
-        {
-            const float to_food = food->x - fish->x;
-            if (fabsf(to_food) > style->radius * 0.6f)
-            {
-                fish->direction = to_food < 0 ? -1 : 1;
-            }
-            target_x = food->x - fish->direction * (style->radius * 0.60f) + food->vx * 0.28f;
-            target_y = clampf(food->y + food_sink_speed(tank, food->x) * 0.35f, 21, 278);
-            pull = 8.0f;
-        }
-        else if (fish->vx * fish->direction < -9.0f)
-        {
-            fish->direction = -fish->direction;
-        }
-
-        const float margin = (float)(style->radius * 2 + 3);
-        const float force_x = -motion[0] * 1.65f + current * sinf(phase * 5.0f);
-        const float force_y = motion[1] * 1.65f + current * cosf(phase * 4.0f);
-        drift(&fish->x, &fish->vx, target_x, pull, force_x, margin, WIDTH - 1 - margin);
-        drift(&fish->y, &fish->vy, target_y, pull, force_y, 35, 271);
-        fish->heading += clampf(fish->direction - fish->heading, -0.22f, 0.22f);
-        fish->tail_phase += frame_seconds * (6.5f + fabsf(fish->vx) * 0.11f + tank->agitation * 4.0f);
-        if (fish->tail_phase >= tau)
-        {
-            fish->tail_phase -= tau;
-        }
-        if (food && fabsf(food->y - fish->y) < 5.0f &&
-            fabsf(food->x - fish->x - fish->heading * style->radius * 0.7f) < 8.0f)
-        {
-            food->life = 0;
-        }
+        update_fish(tank, i, startled);
+    }
+    const float pair_distance = fabsf(tank->fish[3].x - tank->fish[5].x) + fabsf(tank->fish[3].y - tank->fish[5].y);
+    if (pair_distance > 74 && (tank->minds[3].fear > .27f || tank->minds[5].fear > .27f))
+    {
+        tank->pair_separated = true;
+    }
+    if (tank->pair_separated && pair_distance < 40 && tank->agitation < .17f)
+    {
+        tank->pair_separated = false;
+        tank->save.findings |= AQUARIUM_FOUND_REUNION;
     }
     update_reef_animals(tank);
 }
@@ -671,7 +974,7 @@ static void draw_seahorse(uint16_t *frame, const aquarium_t *tank)
 {
     const int x = (int)lroundf(tank->seahorse.x);
     const int y = (int)lroundf(tank->seahorse.y);
-    const int curl = (int)(3.0f * sinf(tank->phase * 4.0f));
+    const int curl = tank->clinging ? 5 : (int)(3.0f * sinf(tank->phase * 4.0f));
     const uint16_t shade = WATER_COLOR(174, 74, 50);
     const uint16_t amber = WATER_COLOR(244, 156, 72);
     const uint16_t light = WATER_COLOR(255, 214, 119);
@@ -712,7 +1015,8 @@ static void draw_hermit_crab(uint16_t *frame, const aquarium_t *tank)
     const bool tucked = tank->agitation > 0.72f;
     const uint16_t rust = WATER_COLOR(183, 76, 66);
     const uint16_t coral = WATER_COLOR(245, 136, 94);
-    const uint16_t shell_rim = WATER_COLOR(219, 171, 121);
+    const bool new_shell = (tank->save.findings & AQUARIUM_FOUND_SHELL) != 0;
+    const uint16_t shell_rim = new_shell ? WATER_COLOR(177, 159, 230) : WATER_COLOR(219, 171, 121);
     ellipse(frame, x, y + 8, 20, 3, WATER_COLOR(17, 51, 63));
     if (!tucked)
     {
@@ -742,7 +1046,8 @@ static void draw_hermit_crab(uint16_t *frame, const aquarium_t *tank)
     ellipse(frame, shell_x, y - 5, 12, 11, WATER_COLOR(125, 86, 84));
     ellipse(frame, shell_x - facing, y - 7, 10, 9, shell_rim);
     ellipse(frame, shell_x - facing * 2, y - 8, 7, 6, WATER_COLOR(165, 113, 93));
-    ellipse(frame, shell_x - facing * 2, y - 9, 5, 4, WATER_COLOR(237, 191, 137));
+    ellipse(frame, shell_x - facing * 2, y - 9, 5, 4,
+            new_shell ? WATER_COLOR(219, 193, 248) : WATER_COLOR(237, 191, 137));
     ellipse(frame, shell_x - facing, y - 9, 2, 2, WATER_COLOR(141, 96, 89));
 }
 
@@ -841,6 +1146,126 @@ static void draw_caustics(uint16_t *frame, const aquarium_t *tank)
     }
 }
 
+static void draw_reef(uint16_t *frame, const aquarium_t *tank)
+{
+    const int x = tank->save.reef_x;
+    const int y = REEF_Y;
+    ellipse(frame, x, y + 9, 26, 7, WATER_COLOR(18, 49, 66));
+    ellipse(frame, x, y, 23, 13, WATER_COLOR(32, 77, 96));
+    ellipse(frame, x - 7, y - 3, 11, 8, WATER_COLOR(53, 100, 113));
+    if (tank->save.reef_style == 0)
+    {
+        const uint16_t coral = WATER_COLOR(159, 90, 133);
+        line(frame, (point_t){x - 3, y + 3}, (point_t){x - 3, y - 21}, 3, coral);
+        line(frame, (point_t){x - 3, y - 7}, (point_t){x - 13, y - 16}, 3, coral);
+        line(frame, (point_t){x - 3, y - 10}, (point_t){x + 7, y - 24}, 3, coral);
+        line(frame, (point_t){x + 9, y + 4}, (point_t){x + 15, y - 12}, 3, WATER_COLOR(212, 126, 118));
+    }
+    else if (tank->save.reef_style == 1)
+    {
+        ellipse(frame, x, y - 3, 17, 13, WATER_COLOR(93, 134, 142));
+        ellipse(frame, x + 1, y, 11, 9, WATER_COLOR(10, 31, 53));
+        span(frame, x - 7, y + 6, x + 9, WATER_COLOR(52, 91, 106));
+    }
+    else
+    {
+        const uint16_t wood = WATER_COLOR(146, 107, 80);
+        triangle(frame, (point_t){x - 22, y - 6}, (point_t){x + 23, y - 9}, (point_t){x + 11, y + 9}, wood);
+        triangle(frame, (point_t){x - 22, y - 6}, (point_t){x - 10, y + 10}, (point_t){x + 11, y + 9}, wood);
+        line(frame, (point_t){x - 4, y - 6}, (point_t){x - 9, y - 28}, 2, WATER_COLOR(199, 149, 105));
+        line(frame, (point_t){x - 12, y - 18}, (point_t){x + 8, y - 15}, 2, wood);
+        ellipse(frame, x - 5, y + 1, 3, 3, WATER_COLOR(14, 39, 54));
+        ellipse(frame, x + 6, y, 3, 3, WATER_COLOR(14, 39, 54));
+    }
+}
+
+static void draw_events(uint16_t *frame, const aquarium_t *tank)
+{
+    if (tank->knock_ripple > 0)
+    {
+        const int radius = 8 + (int)((1.65f - tank->knock_ripple) * 56.0f);
+        for (int i = 0; i < 32; ++i)
+        {
+            const float angle = (float)i * tau / 32.0f;
+            const int x = 119 + (int)(cosf(angle) * radius);
+            const int y = 111 + (int)(sinf(angle) * radius * .66f);
+            tint_light(frame, x, y, 8);
+            tint_light(frame, x + 1, y, 4);
+        }
+    }
+    if (tank->octopus > .03f)
+    {
+        const int x = 194;
+        const int y = 299 - (int)(27.0f * tank->octopus);
+        const uint16_t glow = WATER_COLOR(145, 100, 183);
+        for (int i = -2; i <= 2; ++i)
+        {
+            const int end = x + i * 8 + (int)(3.0f * sinf(tank->phase * 12.0f + i));
+            line(frame, (point_t){x + i * 3, y + 2}, (point_t){end, y + 11}, 2, glow);
+        }
+        ellipse(frame, x, y - 1, 12, 9, glow);
+        ellipse(frame, x - 2, y - 4, 7, 4, WATER_COLOR(171, 130, 203));
+        span(frame, x - 6, y, x - 4, WATER_COLOR(210, 226, 242));
+        span(frame, x + 3, y, x + 5, WATER_COLOR(210, 226, 242));
+    }
+    if (tank->ink > 0)
+    {
+        int radius = 7 + (int)((.9f - tank->ink) * 15.0f);
+        ellipse(frame, 192, 271, radius, radius / 2, WATER_COLOR(26, 29, 70));
+        ellipse(frame, 196, 275, radius / 2, radius / 3, WATER_COLOR(31, 37, 85));
+    }
+    if (tank->lighting == AQUARIUM_NIGHT && tank->motion.still_seconds > 4)
+    {
+        for (int i = 0; i < 12; ++i)
+        {
+            const float phase = tank->phase * 2.0f + i * 2.5f;
+            const int x = 36 + i * 53 % 166 + (int)(9.0f * sinf(phase));
+            const int y = 60 + i * 31 % 181 + (int)(8.0f * cosf(phase));
+            tint_light(frame, x, y, (unsigned)(6 + (int)(4.0f * sinf(phase))));
+        }
+    }
+    ellipse(frame, 176, 214, 10, 4, WATER_COLOR(112, 74, 109));
+    ellipse(frame, 176, 211, 9, 3, WATER_COLOR(210, 130, 160));
+    span(frame, 171, 212, 181, WATER_COLOR(64, 47, 86));
+    if (tank->pearl_active || tank->pearl_glow > 0)
+    {
+        const int x = tank->pearl_active ? (int)lroundf(tank->pearl_x) : 176;
+        const int y = tank->pearl_active ? (int)lroundf(tank->pearl_y) : 207;
+        ellipse(frame, x, y, 4, 4, WATER_COLOR(132, 177, 211));
+        ellipse(frame, x - 1, y - 1, 2, 2, WATER_COLOR(239, 255, 238));
+    }
+}
+
+static void draw_lure_light(uint16_t *frame, const aquarium_t *tank)
+{
+    if (tank->lure_seconds <= 0)
+    {
+        return;
+    }
+    const int top = 28;
+    const int bottom = LURE_Y + 21;
+    const int fade = (int)(fminf(1.0f, tank->lure_seconds / .7f) * 16.0f);
+    const int bend = (int)(6.0f * sinf(tank->phase * 3.0f));
+    for (int y = top + 1; y <= bottom; ++y)
+    {
+        const int depth = y - top;
+        const int width = 4 + depth / 3;
+        const int center = LURE_X + bend * depth / (bottom - top);
+        const int lower_fade = bottom - y + 1;
+        const int strength = fade * (lower_fade < 24 ? lower_fade : 24);
+        for (int col = -width; col <= width; ++col)
+        {
+            const unsigned light = (unsigned)((8 * width - 7 * abs(col)) * strength / (width * 384));
+            if (light != 0)
+            {
+                tint_light(frame, center + col, y, light);
+            }
+        }
+    }
+    ellipse(frame, LURE_X, top, 8, 3, WATER_COLOR(213, 169, 88));
+    span(frame, LURE_X - 5, top, LURE_X + 5, WATER_COLOR(255, 245, 165));
+}
+
 static void apply_lighting(uint16_t *frame, aquarium_lighting_t lighting)
 {
     if (lighting == AQUARIUM_DAY)
@@ -886,30 +1311,97 @@ static void draw_text(uint16_t *frame, int x, int y, const char *text, int scale
     }
 }
 
-static void draw_controls(uint16_t *frame, const aquarium_t *tank)
+static void draw_observation(uint16_t *frame, const aquarium_t *tank)
 {
-    const uint16_t edge = WATER_COLOR(56, 139, 155);
+    static const char *const names[] = {"CLOWNFISH", "CORAL FISH", "BLUE TANG", "GOLD FRY", "REEF FISH", "PEACH FRY"};
+    static const char *const actions[AQUARIUM_ACTION_COUNT] = {
+        [AQUARIUM_EXPLORE] = "EXPLORING", [AQUARIUM_FORAGE] = "LOOKING FOR FOOD",
+        [AQUARIUM_HIDE] = "SEEKING COVER", [AQUARIUM_FOLLOW] = "FOLLOWING A FISH",
+        [AQUARIUM_GUARD] = "GUARDING HOME", [AQUARIUM_REST] = "RESTING",
+        [AQUARIUM_INVESTIGATE] = "CHECKING THE RIPPLE", [AQUARIUM_INSPECT_LIGHT] = "CHECKING THE LIGHT",
+    };
+    static const char *const findings[] = {"CRAB FOUND FOOD", "FRY REUNITED", "SEAHORSE HELD ON", "NIGHT OCTOPUS",
+                                           "PEARL DELIVERED", "DOUBLE TAP", "JELLY IN THE PUMP", "CRAB CHANGED SHELL"};
+    const uint16_t border = WATER_COLOR(57, 132, 153);
+    const uint16_t text = WATER_COLOR(219, 240, 245);
+    const uint16_t accent = WATER_COLOR(115, 234, 198);
+    const int top = tank->page == JOURNAL_PAGE ? 192 : 254;
     const uint16_t panel = WATER_COLOR(12, 35, 56);
-    const uint16_t text = WATER_COLOR(218, 234, 242);
-    const uint16_t accent = WATER_COLOR(124, 231, 211);
-    for (int y = 169; y <= 285; ++y)
+    span(frame, 13, top, 226, border);
+    for (int y = top + 1; y < HEIGHT - 5; ++y)
     {
-        span(frame, 17, y, 222, edge);
-        if (y > 169 && y < 285)
+        span(frame, 13, y, 226, panel);
+    }
+
+    if (tank->page < AQUARIUM_FISH_COUNT)
+    {
+        const aquarium_fish_t *fish = &tank->fish[tank->page];
+        const aquarium_mind_t *mind = &tank->minds[tank->page];
+        const int x = (int)fish->x;
+        const int y = (int)fish->y - 15;
+        span(frame, x - 10, y, x - 5, accent);
+        span(frame, x + 5, y, x + 10, accent);
+        draw_text(frame, 21, 261, names[tank->page], 1, text);
+        draw_text(frame, 21, 272, actions[mind->action], 1, accent);
+        draw_text(frame, 21, 284, "HUNGER", 1, text);
+        draw_text(frame, 118, 284, "ALERT", 1, text);
+        for (int row = 285; row <= 289; ++row)
         {
-            span(frame, 18, y, 221, panel);
+            span(frame, 64, row, 101, border);
+            span(frame, 153, row, 190, border);
+            span(frame, 64, row, 63 + (int)(mind->hunger * 38.0f), accent);
+            span(frame, 153, row, 152 + (int)clampf(mind->fear * 38.0f, 0, 38), WATER_COLOR(245, 155, 104));
+        }
+        draw_text(frame, 21, 297, mind->food_memory > .12f ? "REMEMBERS FOOD" : "LEARNING ITS HOME", 1, text);
+        draw_text(frame, 155, 297, tank->page == tank->save.favorite ? "PINNED" : "M PIN", 1, accent);
+    }
+    else if (tank->page == JOURNAL_PAGE)
+    {
+        draw_text(frame, 21, 199, "REEF DISCOVERIES", 1, accent);
+        for (unsigned i = 0; i < sizeof(findings) / sizeof(findings[0]); ++i)
+        {
+            const bool found = (tank->save.findings & (1U << i)) != 0;
+            draw_text(frame, 21, 212 + (int)i * 11, found ? "X" : "-", 1, found ? accent : border);
+            draw_text(frame, 34, 212 + (int)i * 11, findings[i], 1, found ? text : border);
         }
     }
-    draw_text(frame, 29, 181, "CONTROLS", 2, text);
-    span(frame, 29, 203, 210, edge);
-    const char *const labels[] = {"Q  CLOSE", "L  LIGHT", "M  FEED", "R  BUBBLES"};
-    for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); ++i)
+    else
     {
-        draw_text(frame, 29, 214 + (int)i * 17, labels[i], 1, text);
+        static const char *const decor[] = {"CORAL", "CAVE", "WRECK"};
+        draw_text(frame, 21, 262, "REEF LAYOUT", 1, accent);
+        draw_text(frame, 153, 262, decor[tank->save.reef_style], 1, text);
+        draw_text(frame, 21, 276, "TILT TO MOVE THE REEF", 1, text);
+        draw_text(frame, 21, 290, "M CHANGE DECOR", 1, text);
     }
-    static const char *const light_names[] = {"DAY", "DUSK", "NIGHT"};
-    draw_text(frame, 168, 231, light_names[tank->lighting], 1, accent);
-    draw_text(frame, 168, 265, tank->pump_on ? "ON" : "OFF", 1, accent);
+    draw_text(frame, 21, 307, "L/R PAGE    Q RETURN", 1, accent);
+}
+
+static void draw_tilt_feedback(uint16_t *frame, aquarium_zero_state_t state)
+{
+    if (state == AQUARIUM_ZERO_IDLE)
+    {
+        return;
+    }
+    const uint16_t edge = WATER_COLOR(57, 132, 153);
+    const uint16_t panel = WATER_COLOR(12, 35, 56);
+    span(frame, 52, 31, 187, edge);
+    for (int y = 32; y < 52; ++y)
+    {
+        span(frame, 52, y, 187, panel);
+    }
+    span(frame, 52, 52, 187, edge);
+    if (state == AQUARIUM_ZERO_WAITING)
+    {
+        draw_text(frame, 90, 39, "HOLD STILL", 1, WATER_COLOR(219, 240, 245));
+    }
+    else if (state == AQUARIUM_ZERO_SET)
+    {
+        draw_text(frame, 81, 39, "TILT ZERO SET", 1, WATER_COLOR(115, 234, 198));
+    }
+    else
+    {
+        draw_text(frame, 78, 39, "TILT ZERO FAIL", 1, WATER_COLOR(245, 172, 111));
+    }
 }
 
 void aquarium_draw(const aquarium_t *tank, const uint16_t *background, uint16_t *frame)
@@ -925,20 +1417,36 @@ void aquarium_draw(const aquarium_t *tank, const uint16_t *background, uint16_t 
     }
     draw_food(frame, tank);
     draw_caustics(frame, tank);
+    draw_reef(frame, tank);
 
     const int sway = (int)clampf(3.0f * sinf(tank->phase * 3.0f) + tank->current_x * 0.17f, -17, 17);
-    plant(frame, 14, 304, 67, -9 + sway, WATER_COLOR(21, 103, 108), WATER_COLOR(44, 149, 133));
+    const int view = (int)(tank->motion.tilt_x * 7.0f);
+    plant(frame, 14 + view, 304, 67, -9 + sway, WATER_COLOR(21, 103, 108), WATER_COLOR(44, 149, 133));
     plant(frame, 30, 302, 48, 8 + sway, WATER_COLOR(22, 115, 118), WATER_COLOR(57, 165, 140));
     plant(frame, 41, 307, 69, 13 + sway, WATER_COLOR(23, 117, 115), WATER_COLOR(42, 154, 129));
     plant(frame, 219, 302, 61, 7 + sway, WATER_COLOR(28, 108, 115), WATER_COLOR(45, 151, 140));
-    plant(frame, 231, 299, 68, -8 + sway, WATER_COLOR(19, 90, 104), WATER_COLOR(36, 126, 130));
+    plant(frame, 231 + view, 299, 68, -8 + sway, WATER_COLOR(19, 90, 104), WATER_COLOR(36, 126, 130));
     ellipse(frame, PUMP_X, PUMP_Y + 4, 8, 3, WATER_COLOR(41, 77, 87));
     span(frame, PUMP_X - 4, PUMP_Y + 3, PUMP_X + 4,
          tank->pump_on ? WATER_COLOR(103, 217, 185) : WATER_COLOR(70, 113, 118));
+    const bool changed_shell = (tank->save.findings & AQUARIUM_FOUND_SHELL) != 0;
+    ellipse(frame, SPARE_SHELL_X, 302, 7, 5, changed_shell ? WATER_COLOR(202, 152, 105) : WATER_COLOR(153, 134, 196));
+    ellipse(frame, SPARE_SHELL_X - 1, 301, 4, 3, WATER_COLOR(82, 89, 126));
     draw_hermit_crab(frame, tank);
     apply_lighting(frame, tank->lighting);
-    if (tank->help_open)
+    draw_lure_light(frame, tank);
+    draw_events(frame, tank);
+    if (tank->observing)
     {
-        draw_controls(frame, tank);
+        draw_observation(frame, tank);
     }
+    if (tank->lure_seconds > 0 && tank->motion.zero_state == AQUARIUM_ZERO_IDLE)
+    {
+        for (int y = 30; y <= 46; ++y)
+        {
+            span(frame, 170, y, 230, WATER_COLOR(20, 37, 50));
+        }
+        draw_text(frame, 179, 35, "LURE ON", 1, WATER_COLOR(255, 245, 165));
+    }
+    draw_tilt_feedback(frame, tank->motion.zero_state);
 }
