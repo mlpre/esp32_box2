@@ -1,29 +1,25 @@
 #pragma once
-#include <stddef.h>
-#include <stdbool.h>
 #include <stdint.h>
-#include "driver/i2c_master.h"
+#include <stdbool.h>
 #include "esp_err.h"
+#include "driver/i2c_master.h"
+
+enum
+{
+    KEY_Q = 1,
+    KEY_L = 2,
+    KEY_M = 4,
+    KEY_R = 8
+};
 typedef struct
 {
-    uint16_t xio;
-    int battery_raw;
-    int battery_percent;
-    int battery_mv_estimate;
+    uint16_t raw;
+    uint8_t keys;
+    int mv, percent;
     bool charging;
-    // Physical order: q (back arrow), left (left arrow), middle (M), right (right arrow).
-    bool q_pressed;
-    bool left_pressed;
-    bool middle_pressed;
-    bool right_pressed;
-    bool q_level;
-    bool left_level;
-    bool middle_level;
-    bool right_level;
-    bool expander_outputs_ok;
-} box2_board_state_t;
+} board_state_t;
+
 esp_err_t box2_board_init(void);
-i2c_master_bus_handle_t box2_board_i2c_bus(void);
-int box2_board_i2c_device_count(void);
-esp_err_t box2_board_i2c_scan(uint8_t *addresses, size_t capacity, size_t *count);
-esp_err_t box2_board_read_state(box2_board_state_t *state, bool sample_battery);
+esp_err_t board_poll(board_state_t *state);
+void board_power_off(void);
+void board_check_wake(void);

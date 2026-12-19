@@ -237,7 +237,7 @@ esp_err_t box2_lcd_draw_bitmap(int x_start, int y_start, int x_end, int y_end,
                             y_end > y_start && x_end <= BOX2_LCD_WIDTH &&
                             y_end <= BOX2_LCD_HEIGHT,
                         ESP_ERR_INVALID_ARG, TAG, "invalid bitmap bounds");
-    ESP_RETURN_ON_FALSE(xSemaphoreTake(s_transfer_done, pdMS_TO_TICKS(1000)) == pdTRUE,
+    ESP_RETURN_ON_FALSE(xSemaphoreTake(s_transfer_done, pdMS_TO_TICKS(60)) == pdTRUE,
                         ESP_ERR_TIMEOUT, TAG, "wait for LCD bus");
     esp_err_t err = esp_lcd_panel_draw_bitmap(s_panel, x_start, y_start,
                                               x_end, y_end, pixels);
@@ -246,7 +246,7 @@ esp_err_t box2_lcd_draw_bitmap(int x_start, int y_start, int x_end, int y_end,
         xSemaphoreGive(s_transfer_done);
         return err;
     }
-    ESP_RETURN_ON_FALSE(xSemaphoreTake(s_transfer_done, pdMS_TO_TICKS(1000)) == pdTRUE,
+    ESP_RETURN_ON_FALSE(xSemaphoreTake(s_transfer_done, pdMS_TO_TICKS(60)) == pdTRUE,
                         ESP_ERR_TIMEOUT, TAG, "wait for LCD transfer");
     xSemaphoreGive(s_transfer_done);
     return ESP_OK;

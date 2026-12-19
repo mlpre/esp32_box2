@@ -1,234 +1,115 @@
-# ATK-DNESP32S3-BOX2-WIFI 通用驱动与硬件测试
+# BOX2 USB 键鼠控制器
 
-工程分为根目录下可复用的 ESP-IDF 驱动组件 `driver` 和独立的硬件测试应用 `main`，适配
-`xiaozhi-esp32` PR #954 中的 `ATK-DNESP32S3-BOX2-WIFI`。驱动不依赖测试面板、提示音、
-Wi-Fi 扫描或临时测试文件，可以直接复制到其他 ESP-IDF 工程使用。
+适用于 ATK-DNESP32S3-BOX2-WIFI 和 ESP-IDF 6.0.2。用 Type-C 数据线将 BOX2 接到**接收键鼠输入的电脑**，等屏幕显示「串口模式」 后短按 Q。进入「键鼠已锁定」页面后，板子就会提供 USB 键盘、鼠标和 CDC 控制串口，并自动开启 Wi-Fi 热点。默认锁定，收到控制请求并通过实体按键授权后才输出动作。
 
-## 驱动库调用
+## 选择控制方式
 
-将 `driver` 复制到目标工程根目录，并通过 `EXTRA_COMPONENT_DIRS` 注册；在应用组件的
-`CMakeLists.txt` 中加入 `PRIV_REQUIRES driver`，然后通过聚合头文件调用：
+| 方式 | 如何连接 | 电脑端参数 |
+| --- | --- | --- |
+| USB，默认 | 控制程序运行在接收键鼠输入的电脑上，一根数据线完成通信和供电 | 不加参数。多台板子时指定 `--port COM7`，按实际 CDC 端口替换 |
+| Wi-Fi 直连 | 控制电脑连接热点 **HID**，密码 **`12345678`**。BOX2 的 USB 仍接在接收键鼠输入的电脑上 | 加 `--wifi`，直连 TCP `192.168.4.1:8765` |
 
-```c
-#include "box2.h"
+无需路由器、网页配网或证书。热点不提供互联网，使用云端 AI 时请为控制电脑保留其他上网链路。固件不采集画面。USB 和 Wi-Fi 一次只能有一个控制端获得授权。切换控制端前，先按 L 停止原会话，再从新控制端申请。
 
-ESP_ERROR_CHECK(box2_board_init());
-ESP_ERROR_CHECK(box2_motion_init(box2_board_i2c_bus()));
+> **安全提示**　热点密码固定且公开，控制指令以明文 TCP 传输，应用层不验证对方身份。附近知道密码的设备可以尝试接入并发起控制请求。请在可信环境使用，避免通过该通道输入密码等敏感信息。只有在你刚发起请求且板上显示的来源符合预期时才长按 L。用完按 Q 切回「串口模式」，关闭热点和键鼠输出。
 
-box2_motion_state_t motion = {0};
-ESP_ERROR_CHECK(box2_motion_read(&motion));
-```
+## 实体按键
 
-公开接口按硬件拆分：
+| 按键 | 功能 |
+| --- | --- |
+| Q 返回箭头 | 短按松开后切换串口和键鼠模式，等待电脑重新识别 USB 设备 |
+| L 左箭头 | 每次新会话在屏幕显示「授权请求」后 **60 秒内长按 1 秒** 授权。控制期间按一下立即停止，松开全部键鼠并撤销授权 |
+| M | 长按 3 秒至「松开关机」，松开后关机。倒计时期间提前松开可取消关机，控制授权已撤销。若 USB 仍供电，板子可能进入深睡，唤醒时按住 M 至亮屏 |
+| R 右箭头 | 键鼠模式下查看「热点信息」，串口模式下查看「设备信息」。复位时按住 R 进入 ROM 下载模式 |
 
-- `box2_board_*`：共享 I2C、TCA9555、按键和电池状态
-- `box2_audio_*`：PCM 采集/播放、输出音量和输入增益
-- `box2_lcd_*`：LCD 初始化、背光和 RGB565 位图绘制
-- `box2_motion_*`：SC7A20 初始化和三轴采样
-- `box2_storage_*`：TF 卡挂载、容量刷新、挂载点和卸载
+开机后先松开全部按键。屏幕或按键读取故障时，板子拒绝新控制。客户端每 100 ms 发送心跳。连续 **500 ms** 未收到有效心跳时，固件释放全部输入并重新锁定。即使心跳持续，单次键盘或鼠标按钮按住时间也最多 **2 秒**。切换模式、关机、USB 挂起或控制链路中断同样会撤销授权。
 
-`main/hardware_test_utils.*` 中的提示音、麦克风峰值、SD 读写校验，以及
-`main/hardware_test_screen.*` 中的色条和测试面板，均属于测试层，不会链接进驱动库。
+## 电脑端控制工具
 
-## 已覆盖的硬件
+开发板运行已烧录的固件，无需安装 Python。使用 Wi-Fi 双机控制时，只需在运行 AI 的电脑上安装以下工具，接收键鼠输入的电脑通过 USB 识别键盘和鼠标即可。
 
-| 硬件 | 测试方式 |
-|---|---|
-| ESP32-S3 / 16 MB Flash / 8 MB OPI PSRAM | 启动时读取容量并显示 |
-| I2C（GPIO48/47） | 扫描总线，预期发现 ES8389 `0x10`、SC7A20 `0x19` 和 TCA9555 `0x20` |
-| TCA9555 扩展 IO | 配置并回读电源、扬声器、USB、按键和充电状态引脚 |
-| SC7A20 三轴加速度计 | 校验 ID `0x11`，配置 50 Hz 高精度模式，成组读取 X/Y/Z 并判断六个方向 |
-| ST7789 240×320 并口屏 | 显示 RGB 色条和实时测试面板 |
-| LCD 背光（GPIO21） | 启动时执行三档 PWM 亮度变化 |
-| ES8389 + I2S | 24 kHz 双工初始化、播放两段提示音、持续显示去除直流偏置后的麦克风峰值 |
-| Q/L/M/R 四个按键 | 按物理从左到右排列；上电自动标定空闲电平，同时显示按下状态和原始电平 |
-| 充电状态 | 显示 TCA9555 充电状态输入 |
-| 电池 ADC（GPIO1 / ADC1_CH0） | 每 5 秒采样，按上游 BOX2 标定表估算电压和电量 |
-| 2.4 GHz Wi-Fi | 主动扫描周围 AP，显示数量和最强信号，串口列出前 10 个 |
-| TF/MicroSD 卡 | SPI3 挂载 FAT 文件系统，显示卡名、容量、剩余空间并执行文件写入回读删除测试 |
+| 文件 | 用途 |
+| --- | --- |
+| `tools/box2.py` | 负责 USB 串口和 Wi-Fi 通信、授权申请、心跳和键鼠指令，也可单独查询设备状态 |
+| `tools/box2_mcp.py` | 调用 `box2.py`，让 Codex 等 MCP 客户端查询状态、申请授权并控制键鼠 |
+| `tools/requirements.txt` | 列出电脑端需要安装的 Python 依赖 |
 
-测试初始化时写入 `BOX2_XIO_SAFE_OUTPUTS`，保持 `SYS_POW` 电源锁存，并回读确认
-TCA9555 输出状态。
-
-显示使用 5×7 单倍点阵字体和 PSRAM 全屏帧缓冲，在 240×320 竖屏中同时显示 17 行
-硬件状态。测试面板和麦克风电平条每 400 ms 一起刷新。
-
-SC7A20、ES8389 和 TCA9555 共用 I2C 总线，7 位地址分别为 `0x19`、`0x10` 和 `0x20`。
-TF 卡使用 SPI3：SCLK GPIO17、MOSI GPIO16、MISO GPIO18、CS GPIO15，测试频率为
-25 MHz。TF 卡应在上电前插入，并使用 FAT/FAT32 文件系统；测试不会格式化卡，临时
-文件 `/sdcard/box2_test.tmp` 会在校验完成后自动删除。
-
-## 编译与烧录
-
-本工程仅使用 ESP-IDF 6.0.2，并已完成完整编译验证。
-工程目标是 ESP32-S3 N16R8：16 MB Flash、8 MB OPI PSRAM，控制台使用 USB Serial/JTAG。
-`sdkconfig.defaults` 已将默认构建目标设为 `esp32s3`。
-
-### 1. 准备 ESP-IDF 环境
-
-打开已配置好 ESP-IDF 6.0.2 环境的 PowerShell，进入项目根目录，然后执行：
+在控制电脑的项目根目录打开 PowerShell。首次使用时创建独立环境并安装依赖。
 
 ```powershell
-idf.py --version
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r tools/requirements.txt
 ```
 
-如果尚未配置环境，请先按照 ESP-IDF 安装说明启动对应版本的 PowerShell。成功后，
-`idf.py --version` 应显示 `ESP-IDF v6.0.2`。
+可按连接方式选用下方命令查询设备状态。`status` 只读取状态，无需按 L 授权。
 
-### 2. 首次配置和编译
+### USB
 
-干净源码中没有 `sdkconfig`、`dependencies.lock`、`managed_components` 和 `build`，执行：
+```powershell
+.\.venv\Scripts\python.exe tools/box2.py status
+```
+
+若找不到设备，先确认板子处于键鼠模式，并关闭占用 CDC 端口的程序。需要指定端口时运行 `.\.venv\Scripts\python.exe tools/box2.py --port COM7 status`。串口模式的烧录端口和 HID 模式的控制端口可能不同。
+
+### Wi-Fi
+
+先在操作系统里连接热点 `HID`，如果提示无互联网，请选择保持连接。`--wifi` 指定控制指令经热点发送，不会替你切换电脑的无线网络。
+
+```powershell
+.\.venv\Scripts\python.exe tools/box2.py --wifi status
+```
+
+## MCP 接入
+
+`tools/box2_mcp.py` 提供标准输入输出（stdio）MCP 服务。将 MCP 客户端的启动命令设为项目内 `.venv/Scripts/python.exe` 的绝对路径，首个参数为 `tools/box2_mcp.py` 的绝对路径。USB 使用默认参数，Wi-Fi 在脚本路径后追加 `--wifi`。等待实体授权时，建议把客户端工具超时设为 70 秒以上。
+
+下列两个命令分别展示 USB 和 Wi-Fi 的启动方式。平时由 MCP 客户端启动其中一个进程即可，手动在终端启动时会等待标准输入。
+
+```powershell
+.\.venv\Scripts\python.exe tools/box2_mcp.py
+.\.venv\Scripts\python.exe tools/box2_mcp.py --wifi
+```
+
+| 工具 | 用途 |
+| --- | --- |
+| `box2_status` | 查询状态，不申请控制 |
+| `box2_request` | 申请控制，等待操作者长按 L 确认 |
+| `box2_keys` | 设置最多 6 个普通键和修饰键，使用 USB HID usage 编码，持续 1 至 2000 ms |
+| `box2_mouse` | 设置相对位移、滚轮和按钮。左、右、中键掩码为 1、2、4，位移和滚轮各限 ±127 |
+| `box2_release` | 松开全部键和鼠标按钮，保留当前授权 |
+| `box2_stop` | 撤销授权并关闭连接 |
+
+每条键盘或鼠标指令表示该种设备的完整状态。双击由两次按下和松开组成，拖动需要在每次移动时保持按钮掩码。成功应答表示报告已提交给 USB 栈，无法保证目标应用已处理。只在有权操作的窗口中使用，任务结束后调用 `box2_stop`。
+
+## 构建与恢复
+
+在 ESP-IDF 6.0.2 PowerShell 中运行。普通烧录使用「串口模式」对应的端口，示例为 COM3。若从旧版测试程序升级，请确保不沿用旧 sdkconfig，当前工程使用 1500 KiB 单应用分区。
 
 ```powershell
 idf.py build
+idf.py -p COM3 flash monitor
 ```
 
-构建过程会自动完成以下工作：
+若无法返回「串口模式」，按住最右侧 R，短按 RESET 后松开 R 再烧录。没有独立 RESET 时，在电池供电下先关机，再按住 R 重新上电。一般无需擦除全片。
 
-1. 从 `sdkconfig.defaults` 选择 ESP32-S3 并生成 `sdkconfig`。
-2. 根据 `driver/idf_component.yml` 解析并下载 `espressif/esp_codec_dev`，同时生成 `dependencies.lock`。
-3. 在 `build` 中生成 Bootloader、分区表和应用固件。
+- `driver/` 仅保留本板的电源、按键、电池和 LCD 支持。
+- `main/main.c` 负责启动、按键、模式和关机，`screen.c` 显示状态。
+- `main/usb.c` 负责 CDC 和 HID，`wireless.c` 负责直连热点和 TCP 会话。
+- `main/control.c` 统一执行授权、序号及过期校验、心跳和释放逻辑。
 
-成功时最后会出现 `Project build complete`。主要输出为：
+## 中文屏幕与字库
 
-| 文件 | 烧录地址 | 作用 |
-|---|---:|---|
-| `build/bootloader/bootloader.bin` | `0x0` | 启动加载程序 |
-| `build/partition_table/partition-table.bin` | `0x8000` | Flash 分区表 |
-| `build/esp32_box2.bin` | `0x10000` | 测试应用程序 |
+屏幕分辨率为 240 × 320。主标题使用 26 像素粗体，状态和按键提示使用 16 像素中等字重。热点名、按键字母、接口缩写、串口日志和通信指令保留原有写法。
 
-### 3. 查找串口并烧录
+固件源码已包含点阵字库 `main/ui_font.h`，日常编译和控制键鼠无需运行字库生成器。修改 `main/screen.c` 中的文案后，若新增了正文或标题字库中没有的字符，请在项目根目录运行 `tools/make_ui_font.py` 更新字库。
 
-查看 Windows 串口：
+生成器默认从 Windows 字体目录读取 Noto Sans SC Medium 和 Bold，也可用 `--medium` 和 `--bold` 分别指定字体文件路径。首次生成时安装 Pillow 和 fonttools 即可。
 
 ```powershell
-Get-PnpDevice -Class Ports | Format-Table Status,FriendlyName
+.\.venv\Scripts\python.exe -m pip install Pillow fonttools
+.\.venv\Scripts\python.exe tools/make_ui_font.py
 ```
 
-将下面的 `COM7` 换成实际端口：
+更新字库后，在完整的 ESP-IDF 工程中重新编译并烧录固件，新文字才会显示在开发板上。
 
-```powershell
-idf.py -p COM7 flash monitor
-```
-
-这个命令会自动按正确地址烧录三个镜像，然后打开串口日志。退出监视器按 `Ctrl+]`。
-
-如果无法自动进入下载模式，按住 BOOT、短按 RESET、松开 BOOT，再重新执行烧录命令。
-更换过分区布局或旧固件异常时，可以先完整擦除：
-
-```powershell
-idf.py -p COM7 erase-flash
-idf.py -p COM7 flash monitor
-```
-
-### 4. 生成可从 0x0 直接刷写的单文件
-
-普通 `idf.py build` 生成的是三个分区镜像。如果需要乐鑫 Flash Download Tool 或单文件备份，
-在构建成功后执行：
-
-```powershell
-esptool --chip esp32s3 merge-bin `
-  --flash-mode dio --flash-freq 80m --flash-size 16MB `
-  -o .\build\esp32_box2_full.bin `
-  0x0 .\build\bootloader\bootloader.bin `
-  0x8000 .\build\partition_table\partition-table.bin `
-  0x10000 .\build\esp32_box2.bin
-```
-
-生成的 `build/esp32_box2_full.bin` 应从地址 `0x0` 烧录。命令行直接写入示例：
-
-```powershell
-esptool --chip esp32s3 --port COM7 --baud 460800 write-flash `
-  --flash-mode dio --flash-freq 80m --flash-size 16MB `
-  0x0 .\build\esp32_box2_full.bin
-```
-
-### 5. 清理和重新构建
-
-删除普通编译结果：
-
-```powershell
-idf.py fullclean
-```
-
-需要完全回到干净源码状态时，还可以删除自动生成的 `build`、`managed_components`、
-`sdkconfig` 和 `dependencies.lock`；再次执行第 2 步即可恢复。不要删除
-`sdkconfig.defaults` 或 `driver/idf_component.yml`。
-
-## 上电现象和操作
-
-1. 背光从暗到亮变化，屏幕显示 RGB 色条。
-2. 扬声器播放两段提示音。
-3. 屏幕进入 17 行实时测试面板；串口打印 I2C、音频、Wi-Fi、电池、按键、加速度和 TF 卡详情。
-4. 对麦克风说话，底部绿色电平条应变化。
-5. 物理从左到右的 Q/L/M/R 键分别播放 660/440/880/1040 Hz。上电标定期间不要按住按键。
-6. 转动开发板，`ACC X/Y/Z` 和 `ORI` 应随姿态改变。
-7. 插有可写 TF 卡时，`SD OK`、`RW=OK`、容量和剩余空间应正常显示。
-
-实体按键已按实测确认，面向屏幕时从左到右的对应关系如下，每个键的提示音保持不变：
-
-| 物理位置 | 按键标识 | 软件名 | 输入引脚 | 提示音 |
-|---|---|---|---|---|
-| 第 1 个（最左） | 返回箭头 | Q | TCA9555 P0.6 | 660 Hz |
-| 第 2 个 | 左箭头 | L | TCA9555 P0.5 | 440 Hz |
-| 第 3 个 | M | M | TCA9555 P0.7 | 880 Hz |
-| 第 4 个（最右） | 右箭头 | R | ESP32 GPIO0 | 1040 Hz |
-
-屏幕面板和串口中的 `KEY`、`RAW` 均按物理从左到右的 Q/L/M/R 顺序输出。
-`KEY` 中的 `1` 表示按下；`RAW` 四位是 Q/L/M/R 的原始电平，应与松开时比较，
-不要假设空闲电平全为 `1`。上电时会自动标定空闲电平；如果启动时按住了某个键，
-请松开所有按键后重新启动。
-
-复验时，松开所有按键后重启，等待串口出现 `Interactive mode`，确认
-`KEY Q0 L0 M0 R0`。再从左到右逐键按住 3 秒、松开 2 秒，确认对应位置的
-`KEY` 变为 `1`、`RAW` 同一位翻转，松开后恢复；依次应为 Q、L、M、R。
-
-面板中的 `OK` 表示驱动调用和可回读状态正常。LCD 色彩、背光变化、扬声器声音、
-麦克风电平和实体按键仍需人工观察，这些项目无法仅靠固件自动判定。
-
-## 主要文件
-
-- `driver/*.h`：稳定的公开 API 和板级配置
-- `driver/*.c`：音频、板级 IO、LCD、运动和存储驱动实现
-- `main/hardware_test_utils.c`：提示音、麦克风峰值和 TF 卡读写测试
-- `main/hardware_test_screen.c`：测试专用色条和实时状态面板
-- `main/main.c`：启动自检、Wi-Fi 扫描和交互循环
-
-## 干净源码目录
-
-本工程交付时只保留下面这些源码和可复现配置：
-
-```text
-esp32_box2/
-├─ .gitignore
-├─ CMakeLists.txt
-├─ README.md
-├─ sdkconfig.defaults
-├─ driver/
-│  ├─ CMakeLists.txt
-│  ├─ idf_component.yml
-│  ├─ box2.h
-│  ├─ box2_config.h
-│  ├─ box2_board.c
-│  ├─ box2_board.h
-│  ├─ box2_audio.c
-│  ├─ box2_audio.h
-│  ├─ box2_motion.c
-│  ├─ box2_motion.h
-│  ├─ box2_storage.c
-│  ├─ box2_storage.h
-│  ├─ box2_lcd.c
-│  └─ box2_lcd.h
-└─ main/
-   ├─ CMakeLists.txt
-   ├─ main.c
-   ├─ hardware_test_utils.c
-   ├─ hardware_test_utils.h
-   ├─ hardware_test_screen.c
-   └─ hardware_test_screen.h
-```
-
-`build/`、`managed_components/`、`sdkconfig` 和 `dependencies.lock` 都是构建时自动生成的内容，
-不属于源码交付物。
-
-硬件定义来源：[xiaozhi-esp32 PR #954](https://github.com/78/xiaozhi-esp32/pull/954/changes)。
+Noto Sans SC 的版权和 SIL Open Font License 1.1 许可文本见 [main/OFL.txt](main/OFL.txt)。

@@ -4,6 +4,8 @@
 #include "esp_adc/adc_oneshot.h"
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_sleep.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #define TCA9555_REG_INPUT0 0x00
@@ -13,11 +15,7 @@ static const char *TAG = "box2_board";
 static i2c_master_bus_handle_t s_i2c_bus;
 static i2c_master_dev_handle_t s_tca9555;
 static adc_oneshot_unit_handle_t s_adc;
-static int s_i2c_device_count;
-static bool s_key_q_idle;
-static bool s_key_l_idle;
-static bool s_key_m_idle;
-static bool s_key_r_idle;
+static uint16_t outputs = BOX2_XIO_SAFE_OUTPUTS;
 static esp_err_t tca_write_u16(uint8_t reg, uint16_t value)
 {
     const uint8_t data[] = {reg, (uint8_t)value, (uint8_t)(value >> 8)};
@@ -40,12 +38,7 @@ static int battery_percent_from_raw(int raw)
         int raw;
         int percent;
     } levels[] = {
-        {2696, 0},
-        {2724, 20},
-        {2861, 40},
-        {3038, 60},
-        {3150, 80},
-        {3280, 100},
+        {2696, 0}, {2724, 20}, {2861, 40}, {3038, 60}, {3150, 80}, {3280, 100},
     };
     if (raw <= levels[0].raw)
     {
@@ -59,9 +52,9 @@ static int battery_percent_from_raw(int raw)
     {
         if (raw < levels[i + 1].raw)
         {
-            return levels[i].percent +
-                   (raw - levels[i].raw) * (levels[i + 1].percent - levels[i].percent) /
-                       (levels[i + 1].raw - levels[i].raw);
+            return levels[i].percent + (raw - levels[i].raw) *
+                                           (levels[i + 1].percent - levels[i].percent) /
+                                           (levels[i + 1].raw - levels[i].raw);
         }
     }
     return 100;
@@ -73,12 +66,7 @@ static int battery_mv_from_raw(int raw)
         int raw;
         int mv;
     } levels[] = {
-        {2696, 3480},
-        {2724, 3530},
-        {2861, 3700},
-        {3038, 3900},
-        {3150, 4020},
-        {3280, 4140},
+        {2696, 3480}, {2724, 3530}, {2861, 3700}, {3038, 3900}, {3150, 4020}, {3280, 4140},
     };
     if (raw <= levels[0].raw)
     {
@@ -92,41 +80,11 @@ static int battery_mv_from_raw(int raw)
     {
         if (raw < levels[i + 1].raw)
         {
-            return levels[i].mv +
-                   (raw - levels[i].raw) * (levels[i + 1].mv - levels[i].mv) /
-                       (levels[i + 1].raw - levels[i].raw);
+            return levels[i].mv + (raw - levels[i].raw) * (levels[i + 1].mv - levels[i].mv) /
+                                      (levels[i + 1].raw - levels[i].raw);
         }
     }
     return levels[5].mv;
-}
-static esp_err_t read_battery(int *raw)
-{
-    ESP_RETURN_ON_ERROR(tca_write_u16(TCA9555_REG_CONFIG0,
-                                      BOX2_XIO_INPUT_MASK & ~BOX2_XIO_CHG_CTRL),
-                        TAG, "enable battery divider");
-    ESP_RETURN_ON_ERROR(tca_write_u16(TCA9555_REG_OUTPUT0,
-                                      BOX2_XIO_SAFE_OUTPUTS & ~BOX2_XIO_CHG_CTRL),
-                        TAG, "drive battery divider");
-    vTaskDelay(pdMS_TO_TICKS(100));
-    int total = 0;
-    int sample = 0;
-    esp_err_t err = ESP_OK;
-    for (int i = 0; i < 16; ++i)
-    {
-        err = adc_oneshot_read(s_adc, BOX2_BATTERY_ADC_CHANNEL, &sample);
-        if (err != ESP_OK)
-        {
-            break;
-        }
-        total += sample;
-    }
-    esp_err_t restore_err = tca_write_u16(TCA9555_REG_CONFIG0, BOX2_XIO_INPUT_MASK);
-    if (err == ESP_OK && restore_err == ESP_OK)
-    {
-        *raw = total / 16;
-        return ESP_OK;
-    }
-    return err != ESP_OK ? err : restore_err;
 }
 esp_err_t box2_board_init(void)
 {
@@ -150,13 +108,14 @@ esp_err_t box2_board_init(void)
         .device_address = BOX2_TCA9555_ADDR,
         .scl_speed_hz = 400000,
     };
-    ESP_RETURN_ON_ERROR(i2c_master_bus_add_device(s_i2c_bus, &tca_cfg, &s_tca9555),
-                        TAG, "add TCA9555");
-    ESP_RETURN_ON_ERROR(tca_write_u16(TCA9555_REG_OUTPUT0, BOX2_XIO_SAFE_OUTPUTS),
-                        TAG, "set safe expander outputs");
-    ESP_RETURN_ON_ERROR(tca_write_u16(TCA9555_REG_CONFIG0, BOX2_XIO_INPUT_MASK),
-                        TAG, "configure expander directions");
-    s_i2c_device_count = 0;
+    ESP_RETURN_ON_ERROR(i2c_master_bus_add_device(s_i2c_bus, &tca_cfg, &s_tca9555), TAG,
+                        "add TCA9555");
+    ESP_RETURN_ON_ERROR(tca_write_u16(TCA9555_REG_OUTPUT0, BOX2_XIO_SAFE_OUTPUTS), TAG,
+                        "set safe expander outputs");
+    ESP_RETURN_ON_ERROR(tca_write_u16(TCA9555_REG_CONFIG0, BOX2_XIO_INPUT_MASK), TAG,
+                        "configure expander directions");
+    gpio_deep_sleep_hold_dis();
+    gpio_hold_dis(BOX2_LCD_BACKLIGHT);
     const gpio_config_t key_cfg = {
         .pin_bit_mask = (1ULL << BOX2_BUTTON_RIGHT) | (1ULL << BOX2_TCA9555_INT),
         .mode = GPIO_MODE_INPUT,
@@ -165,27 +124,6 @@ esp_err_t box2_board_init(void)
         .intr_type = GPIO_INTR_DISABLE,
     };
     ESP_RETURN_ON_ERROR(gpio_config(&key_cfg), TAG, "configure keys");
-    int q_high = 0;
-    int l_high = 0;
-    int m_high = 0;
-    int r_high = 0;
-    for (int i = 0; i < 16; ++i)
-    {
-        uint16_t keys = 0;
-        ESP_RETURN_ON_ERROR(tca_read_u16(TCA9555_REG_INPUT0, &keys), TAG,
-                            "calibrate key idle levels");
-        q_high += (keys & BOX2_XIO_KEY_Q) != 0;
-        l_high += (keys & BOX2_XIO_KEY_L) != 0;
-        m_high += (keys & BOX2_XIO_KEY_M) != 0;
-        r_high += gpio_get_level(BOX2_BUTTON_RIGHT) != 0;
-        vTaskDelay(pdMS_TO_TICKS(5));
-    }
-    s_key_q_idle = q_high >= 8;
-    s_key_l_idle = l_high >= 8;
-    s_key_m_idle = m_high >= 8;
-    s_key_r_idle = r_high >= 8;
-    ESP_LOGI(TAG, "key idle levels: Q(BACK/P6)=%d L(P5)=%d M(P7)=%d R(GPIO0)=%d",
-             s_key_q_idle, s_key_l_idle, s_key_m_idle, s_key_r_idle);
     const adc_oneshot_unit_init_cfg_t adc_unit_cfg = {
         .unit_id = ADC_UNIT_1,
         .ulp_mode = ADC_ULP_MODE_DISABLE,
@@ -195,64 +133,82 @@ esp_err_t box2_board_init(void)
         .atten = ADC_ATTEN_DB_12,
         .bitwidth = ADC_BITWIDTH_12,
     };
-    ESP_RETURN_ON_ERROR(adc_oneshot_config_channel(s_adc, BOX2_BATTERY_ADC_CHANNEL,
-                                                   &adc_chan_cfg),
+    ESP_RETURN_ON_ERROR(adc_oneshot_config_channel(s_adc, BOX2_BATTERY_ADC_CHANNEL, &adc_chan_cfg),
                         TAG, "configure battery ADC");
     return ESP_OK;
 }
-i2c_master_bus_handle_t box2_board_i2c_bus(void)
+
+// The main task owns the expander. Never rewrite its output latches during ADC sampling.
+esp_err_t board_poll(board_state_t *s)
 {
-    return s_i2c_bus;
-}
-int box2_board_i2c_device_count(void)
-{
-    return s_i2c_device_count;
+    uint16_t raw;
+    esp_err_t err = tca_read_u16(TCA9555_REG_INPUT0, &raw);
+    if (err != ESP_OK)
+        return err;
+    s->raw = raw;
+    s->charging = !(raw & BOX2_XIO_CHRG);
+    s->keys = ((raw & BOX2_XIO_KEY_M) ? KEY_M : 0) | ((raw & BOX2_XIO_KEY_L) ? 0 : KEY_L) |
+              ((raw & BOX2_XIO_KEY_Q) ? 0 : KEY_Q) |
+              (gpio_get_level(BOX2_BUTTON_RIGHT) ? 0 : KEY_R);
+    static int64_t next;
+    static bool sampling;
+    int64_t now = esp_timer_get_time();
+    if (now < next)
+        return ESP_OK;
+    if (!sampling)
+    {
+        err = tca_write_u16(TCA9555_REG_CONFIG0, BOX2_XIO_INPUT_MASK & ~BOX2_XIO_CHG_CTRL);
+        sampling = err == ESP_OK;
+        next = now + 100000;
+        return err;
+    }
+    int total = 0;
+    for (int i = 0; i < 16; ++i)
+    {
+        int sample;
+        err = adc_oneshot_read(s_adc, BOX2_BATTERY_ADC_CHANNEL, &sample);
+        if (err != ESP_OK)
+            break;
+        total += sample;
+    }
+    if (tca_write_u16(TCA9555_REG_CONFIG0, BOX2_XIO_INPUT_MASK) != ESP_OK)
+        return ESP_FAIL;
+    sampling = false;
+    next = now + 5000000;
+    if (err == ESP_OK)
+    {
+        s->mv = battery_mv_from_raw(total / 16);
+        s->percent = battery_percent_from_raw(total / 16);
+    }
+    return err;
 }
 
-esp_err_t box2_board_i2c_scan(uint8_t *addresses, size_t capacity, size_t *count)
+void board_power_off(void)
 {
-    ESP_RETURN_ON_FALSE(s_i2c_bus && count, ESP_ERR_INVALID_ARG, TAG,
-                        "invalid I2C scan arguments");
-    size_t found = 0;
-    for (uint8_t address = 1; address < 0x7f; ++address)
-    {
-        if (i2c_master_probe(s_i2c_bus, address, 20) == ESP_OK)
-        {
-            if (addresses && found < capacity)
-            {
-                addresses[found] = address;
-            }
-            ++found;
-        }
-    }
-    *count = found;
-    s_i2c_device_count = (int)found;
-    return found > capacity && addresses ? ESP_ERR_INVALID_SIZE : ESP_OK;
+    // Called with keys released. CHG_CTRL's output latch has been low since boot.
+    tca_write_u16(TCA9555_REG_CONFIG0, BOX2_XIO_INPUT_MASK & ~BOX2_XIO_CHG_CTRL);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    outputs &= ~(BOX2_XIO_SYS_POW | BOX2_XIO_SPK_EN);
+    tca_write_u16(TCA9555_REG_OUTPUT0, outputs);
+    vTaskDelay(pdMS_TO_TICKS(500));
+    // Some revisions remain powered on USB. Restore charger operation before sleeping.
+    tca_write_u16(TCA9555_REG_CONFIG0, BOX2_XIO_INPUT_MASK);
+    uint16_t ignored;
+    tca_read_u16(TCA9555_REG_INPUT0, &ignored);
+    gpio_hold_en(BOX2_LCD_BACKLIGHT);
+    gpio_deep_sleep_hold_en();
+    ESP_ERROR_CHECK(
+        esp_sleep_enable_ext1_wakeup_io(1ULL << BOX2_TCA9555_INT, ESP_EXT1_WAKEUP_ANY_LOW));
+    esp_deep_sleep_start();
 }
-esp_err_t box2_board_read_state(box2_board_state_t *state, bool sample_battery)
+
+void board_check_wake(void)
 {
-    ESP_RETURN_ON_FALSE(state, ESP_ERR_INVALID_ARG, TAG, "state is null");
-    uint16_t xio = 0;
-    ESP_RETURN_ON_ERROR(tca_read_u16(TCA9555_REG_INPUT0, &xio), TAG, "read expander");
-    state->xio = xio;
-    state->charging = (xio & BOX2_XIO_CHRG) == 0;
-    state->q_level = (xio & BOX2_XIO_KEY_Q) != 0;
-    state->left_level = (xio & BOX2_XIO_KEY_L) != 0;
-    state->middle_level = (xio & BOX2_XIO_KEY_M) != 0;
-    state->right_level = gpio_get_level(BOX2_BUTTON_RIGHT) != 0;
-    state->q_pressed = state->q_level != s_key_q_idle;
-    state->left_pressed = state->left_level != s_key_l_idle;
-    state->middle_pressed = state->middle_level != s_key_m_idle;
-    state->right_pressed = state->right_level != s_key_r_idle;
-    state->expander_outputs_ok =
-        (xio & BOX2_XIO_OUTPUT_MASK) == (BOX2_XIO_SAFE_OUTPUTS & BOX2_XIO_OUTPUT_MASK);
-    if (sample_battery)
+    if (!(esp_sleep_get_wakeup_causes() & (1UL << ESP_SLEEP_WAKEUP_EXT1)))
+        return;
+    uint16_t raw;
+    if (tca_read_u16(TCA9555_REG_INPUT0, &raw) == ESP_OK && !(raw & BOX2_XIO_KEY_M))
     {
-        int raw = 0;
-        ESP_RETURN_ON_ERROR(read_battery(&raw), TAG, "sample battery");
-        state->battery_raw = raw;
-        state->battery_percent = battery_percent_from_raw(raw);
-        state->battery_mv_estimate = battery_mv_from_raw(raw);
+        board_power_off();
     }
-    return ESP_OK;
 }
