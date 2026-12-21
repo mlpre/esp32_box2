@@ -12,6 +12,7 @@
 #include "freertos/task.h"
 
 #define HID_REQUEST 0x424f5832u
+#define SCREEN_TIMEOUT_MS 10000
 static RTC_NOINIT_ATTR uint32_t next_boot;
 static bool hid, display, info;
 static board_state_t board;
@@ -107,6 +108,8 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(esp_task_wdt_add(NULL));
     int64_t sample = 0, refresh = 0, log = 0;
+    int64_t screen_off_at = now_ms() + SCREEN_TIMEOUT_MS;
+    bool backlight_on = display;
     bool healthy = false;
     uint8_t reported = 255;
     while (true)
@@ -116,9 +119,19 @@ void app_main(void)
         if (now >= sample)
         {
             sample = now + 8;
+            bool was_pressed = board.keys != 0;
             healthy = board_poll(&board) == ESP_OK;
             if (healthy)
+            {
+                // Count from release, including L which has no other action.
+                if (board.keys || was_pressed)
+                {
+                    screen_off_at = now + SCREEN_TIMEOUT_MS;
+                    if (!backlight_on)
+                        refresh = now;
+                }
                 check_buttons(now);
+            }
             else
             {
                 waiting = true;
@@ -143,9 +156,17 @@ void app_main(void)
         if (display && now >= refresh)
         {
             refresh = now + 200;
-            display = screen_draw(&board, hid, info, countdown, waiting);
-            if (!display)
-                control_stop("LCD FAULT");
+            bool awake = now < screen_off_at;
+            if (awake)
+            {
+                if (refresh > screen_off_at)
+                    refresh = screen_off_at;
+                display = screen_draw(&board, hid, info, countdown, waiting);
+                if (!display)
+                    control_stop("LCD FAULT");
+            }
+            if (display && awake != backlight_on && box2_lcd_set_backlight(awake ? 100 : 0) == ESP_OK)
+                backlight_on = awake;
         }
         vTaskDelay(pdMS_TO_TICKS(hid ? 2 : 8));
     }
