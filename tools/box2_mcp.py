@@ -1,4 +1,4 @@
-"""BOX2 stdio MCP server. No provisioning or privileged device settings."""
+"""BOX2 USB and Wi-Fi stdio MCP server."""
 import argparse
 import atexit
 from threading import RLock
@@ -14,7 +14,7 @@ target = {}
 
 @mcp.tool()
 def box2_status() -> dict:
-    """Read the device status. Does not request or approve keyboard/mouse output."""
+    """Read the device status without starting a control session."""
     with guard:
         if active:
             result = active.status()
@@ -27,10 +27,15 @@ def box2_status() -> dict:
 
 @mcp.tool()
 def box2_request() -> str:
-    """Request a single local grant. Hold L on BOX2 for one second within 60 seconds."""
-    global active
+    """Open a BOX2 session immediately. Optional before the first keyboard or mouse report."""
     with guard:
-        box2_stop()
+        connected()
+        return "Session active. Call box2_stop when finished."
+
+
+def connected():
+    global active
+    if active is None:
         device = Controller(**target)
         try:
             device.claim()
@@ -38,20 +43,14 @@ def box2_request() -> str:
             device.close()
             raise
         active = device
-        return "Local grant active. Call box2_stop when finished."
-
-
-def granted():
-    if not active:
-        raise RuntimeError("Call box2_request and wait for physical approval")
     return active
 
 
 @mcp.tool()
 def box2_keys(usages: list[int], modifiers: int = 0, duration_ms: int = 80) -> str:
-    """Send one bounded USB HID keyboard state, <=6 usages, modifier bit mask, 1..2000 ms."""
+    """Send a USB HID keyboard state with up to 6 usages and a positive duration in ms."""
     with guard:
-        granted().keys(usages, modifiers, duration_ms)
+        connected().keys(usages, modifiers, duration_ms)
         return "Report queued"
 
 
@@ -60,7 +59,7 @@ def box2_mouse(dx: int = 0, dy: int = 0, buttons: int = 0,
                wheel: int = 0, duration_ms: int = 80) -> str:
     """Send relative motion and complete button state. Left=1, right=2, middle=4."""
     with guard:
-        granted().mouse(dx, dy, buttons, wheel, duration_ms)
+        connected().mouse(dx, dy, buttons, wheel, duration_ms)
         return "Report queued"
 
 
@@ -68,13 +67,15 @@ def box2_mouse(dx: int = 0, dy: int = 0, buttons: int = 0,
 def box2_release() -> str:
     """Release all keys and buttons without ending the current session."""
     with guard:
-        granted().send("RELEASE")
+        if active is None:
+            return "No active session"
+        active.send("RELEASE")
         return "Release requested"
 
 
 @mcp.tool()
 def box2_stop() -> str:
-    """Revoke the grant and close the transport."""
+    """Release inputs and close the current connection."""
     global active
     with guard:
         if active:

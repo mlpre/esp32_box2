@@ -1,4 +1,14 @@
 dependencies:
+  espressif/esp_codec_dev:
+    component_hash: 4779f31a3ba3f9b38aee1afe6ccb9ba8f6108dc3a6e77d39d7d714e9a215371b
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=4.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.6.2
   espressif/esp_tinyusb:
     component_hash: cfb066b239957ebfba5f7a7764e534b3000d3b400fd42d11bedb6ee5e6eaf3c9
     dependencies:
@@ -26,7 +36,7 @@ dependencies:
       require: private
       version: '>=5.0'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     targets:
     - esp32s2
@@ -40,8 +50,10 @@ dependencies:
       type: idf
     version: 6.0.2
 direct_dependencies:
+- espressif/esp_codec_dev
 - espressif/esp_tinyusb
+- espressif/tinyusb
 - idf
-manifest_hash: eeb121e0fa5eb4cf9fe387c376ff603b79809f9f357143ac3a4bf3a25e800b19
+manifest_hash: 25e077430a8e6d7d43071ded0a3d6365120cb699f194709b96a965cd0fd968b5
 target: esp32s3
 version: 3.0.0

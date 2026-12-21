@@ -1,5 +1,6 @@
 #include "screen.h"
 #include "control.h"
+#include "microphone.h"
 #include "wireless.h"
 #include "usb.h"
 #include "box2_lcd.h"
@@ -27,6 +28,7 @@ enum
     CAP = 0x1f3548,
 };
 static uint16_t *frame;
+static int row_height;
 
 static uint16_t pixel(uint32_t rgb)
 {
@@ -170,9 +172,10 @@ static void header(const board_state_t *b, uint32_t accent)
 
 static void row(int i, const char *name, const char *value, uint32_t color)
 {
-    int y = 128 + i * 30;
+    int top = 113 + i * row_height;
+    int y = top + row_height / 2;
     if (i)
-        rect(24, y - 15, 192, 1, LINE);
+        rect(24, top, 192, 1, LINE);
     draw(24, y, name, false, MUTED, PANEL);
     right(216, y, value, color, PANEL);
 }
@@ -197,36 +200,33 @@ static const char *network_label(const char *status)
     return status;
 }
 
-static const char *locked_reason(const char *reason)
+static const char *idle_status(const char *reason)
 {
     static const struct
     {
         const char *code, *label;
     } labels[] = {
-        {"TIMEOUT", "心跳超时，已停止控制"}, {"DISCONNECTED", "控制端已断开"},
-        {"CANCELLED", "授权请求已过期"},     {"LOCAL STOP", "已手动停止控制"},
-        {"USB STALL", "USB 传输异常"},       {"USB OFFLINE", "请连接电脑的 USB 接口"},
-        {"IO FAULT", "按键读取异常"},        {"LCD FAULT", "屏幕通信异常"},
-        {"STOPPED", "控制已停止"},
+        {"DISCONNECTED", "控制端已断开"}, {"STOPPED", "控制已停止"},
+        {"USB STALL", "USB 传输异常"},    {"USB OFFLINE", "请连接电脑的 USB 接口"},
+        {"IO FAULT", "按键读取异常"},     {"LCD FAULT", "屏幕通信异常"},
     };
     for (size_t i = 0; i < COUNT(labels); ++i)
         if (!strcmp(labels[i].code, reason))
             return labels[i].label;
-    return "等待控制端发起请求";
+    return usb_online() ? "等待控制端连接" : "请连接电脑的 USB 接口";
 }
 
 static const char *const headings[] = {
     /* TITLES */
-    "串口模式", "设备信息", "键鼠已锁定", "授权请求", "正在控制",
-    "热点信息", "即将关机", "松开关机",   "设备异常"
+    "串口模式", "设备信息", "键鼠模式", "正在控制",
+    "热点信息", "即将关机", "松开关机", "设备异常"
     /* TITLES */
 };
 enum page
 {
     SERIAL_PAGE,
     DIAG,
-    LOCKED,
-    REQUEST,
+    IDLE,
     ACTIVE,
     HOTSPOT,
     POWER,
@@ -249,20 +249,18 @@ bool screen_draw(const board_state_t *b, bool hid, bool info, int countdown, boo
     enum page p = countdown == 0  ? RELEASE
                   : countdown > 0 ? POWER
                   : fault         ? FAULT
-                  : s.pending     ? REQUEST
                   : info          ? (hid ? HOTSPOT : DIAG)
                   : !hid          ? SERIAL_PAGE
                   : s.owner       ? ACTIVE
-                                  : LOCKED;
+                                  : IDLE;
     uint32_t accent = (p == FAULT || countdown >= 0) ? RED
-                      : s.pending                    ? AMBER
                       : s.owner                      ? TEAL
                       : hid                          ? 0x64d5e9
                                                      : BLUE;
     char value[48], ip[20];
     wireless_status(ip);
     const char *address = network_label(ip);
-    const char *source = (s.pending ? s.pending : s.owner) == WIFI ? "无线连接" : "USB 有线";
+    const char *source = s.owner == WIFI ? "无线连接" : "USB 有线";
     const char *subtitle;
     switch (p)
     {
@@ -273,11 +271,8 @@ bool screen_draw(const board_state_t *b, bool hid, bool info, int countdown, boo
     case RELEASE:
         subtitle = "请松开 M 键";
         break;
-    case REQUEST:
-        subtitle = s.pending == WIFI ? "无线设备请求控制" : "USB 设备请求控制";
-        break;
     case ACTIVE:
-        subtitle = "按 L 立即停止控制";
+        subtitle = "按 Q 切回串口模式";
         break;
     case DIAG:
         subtitle = "串口模式下的运行状态";
@@ -286,10 +281,10 @@ bool screen_draw(const board_state_t *b, bool hid, bool info, int countdown, boo
         subtitle = "可烧录固件和查看日志";
         break;
     case HOTSPOT:
-        subtitle = s.owner ? "键鼠控制中，按 L 急停" : "使用下方密码连接热点";
+        subtitle = "使用下方密码连接热点";
         break;
     default:
-        subtitle = locked_reason(s.reason);
+        subtitle = idle_status(s.reason);
         break;
     }
     if (waiting && !fault && countdown < 0)
@@ -303,6 +298,7 @@ bool screen_draw(const board_state_t *b, bool hid, bool info, int countdown, boo
     draw(14, 95, subtitle, false, MUTED, BG);
 
     rounded(12, 113, 216, 121, 10, PANEL);
+    row_height = hid ? 24 : 30;
     if (p == HOTSPOT)
     {
         row(0, "热点名称", hotspot_name(), TEXT);
@@ -321,15 +317,6 @@ bool screen_draw(const board_state_t *b, bool hid, bool info, int countdown, boo
         snprintf(value, sizeof(value), "%02lld:%02d:%02d", (long long)(t / 3600),
                  (int)(t / 60 % 60), (int)(t % 60));
         row(3, "运行时间", value, TEXT);
-    }
-    else if (p == REQUEST)
-    {
-        row(0, "请求来源", source, AMBER);
-        int seconds = 60 - (int)((now_ms() - s.since) / 1000);
-        snprintf(value, sizeof(value), "%d 秒", seconds < 0 ? 0 : seconds);
-        row(1, "剩余时间", value, TEXT);
-        row(2, "确认授权", "长按 L 键 1 秒", AMBER);
-        row(3, "忽略请求", "到期自动取消", MUTED);
     }
     else if (countdown >= 0)
     {
@@ -352,6 +339,12 @@ bool screen_draw(const board_state_t *b, bool hid, bool info, int countdown, boo
         row(2, "无线热点", hotspot_connected() ? "已连接" : address, TEXT);
         row(3, "有线串口", usb_terminal() ? "已打开" : "未打开", TEXT);
     }
+    if (hid)
+    {
+        microphone_state_t mic = microphone_state();
+        row(4, "USB MIC", mic == MIC_ACTIVE ? "使用中" : mic == MIC_IDLE ? "待机" : "设备异常",
+            mic == MIC_ACTIVE ? TEAL : mic == MIC_IDLE ? MUTED : RED);
+    }
     if (countdown >= 0)
     {
         for (int i = 0; i < 3; ++i)
@@ -362,14 +355,8 @@ bool screen_draw(const board_state_t *b, bool hid, bool info, int countdown, boo
     else
     {
         button(14, 262, "Q", hid ? "切到串口" : "切到键鼠", accent);
-        if (hid)
-            button(127, 262, "L", s.pending ? "长按授权" : "紧急停止",
-                   s.owner     ? RED
-                   : s.pending ? AMBER
-                               : MUTED);
         button(14, 297, "M", "长按关机", MUTED);
-        if (!s.pending)
-            button(127, 297, "R", info ? "返回主页" : hid ? "热点信息" : "设备信息", MUTED);
+        button(127, 297, "R", info ? "返回主页" : hid ? "热点信息" : "设备信息", MUTED);
     }
     return box2_lcd_draw_bitmap(0, 0, WIDTH, HEIGHT, frame) == ESP_OK;
 }

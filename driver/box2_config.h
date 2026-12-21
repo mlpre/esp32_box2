@@ -1,5 +1,9 @@
 #pragma once
 #include "driver/gpio.h"
+#define BOX2_I2S_MCLK GPIO_NUM_38
+#define BOX2_I2S_BCLK GPIO_NUM_40
+#define BOX2_I2S_WS GPIO_NUM_42
+#define BOX2_I2S_DIN GPIO_NUM_39
 #define BOX2_I2C_SDA GPIO_NUM_48
 #define BOX2_I2C_SCL GPIO_NUM_47
 #define BOX2_TCA9555_ADDR 0x20

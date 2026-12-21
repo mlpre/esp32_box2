@@ -11,8 +11,8 @@
 #include <inttypes.h>
 
 static control_view_t state = {.reason = "STARTUP"};
-static uint32_t seq;
-static int64_t last_ping, key_until, mouse_until, releasing_since;
+static uint32_t session_id, seq;
+static int64_t key_until, mouse_until;
 static bool ready, key_up = true, mouse_up = true;
 static bool connected;
 
@@ -33,12 +33,12 @@ void control_stop(const char *reason)
 {
     state = (control_view_t){.reason = reason};
     key_up = mouse_up = true;
-    key_until = mouse_until = seq = 0;
-    releasing_since = now_ms();
+    key_until = mouse_until = 0;
+    session_id = seq = 0;
 }
 void control_lost(source_t src)
 {
-    if (state.owner == src || state.pending == src)
+    if (state.owner == src)
         control_stop("DISCONNECTED");
 }
 
@@ -52,44 +52,25 @@ void control_tick(bool permitted)
         control_stop(online ? "USB CONNECTED" : "USB OFFLINE");
     }
     ready = permitted && online;
-    if (!ready && (state.owner || state.pending))
-        control_stop("LOCKED");
-    if (state.owner && now - last_ping >= 500)
-        control_stop("TIMEOUT");
-    if (state.pending && now - state.since >= 60000)
-        control_stop("CANCELLED");
+    if (!ready && state.owner)
+        control_stop("STOPPED");
     if (!online)
         return;
     if (key_until && now >= key_until)
     {
         key_until = 0;
         key_up = true;
-        releasing_since = now;
     }
     if (mouse_until && now >= mouse_until)
     {
         mouse_until = 0;
         mouse_up = true;
-        releasing_since = now;
     }
     uint8_t empty[6] = {0};
     if (key_up && usb_key(0, empty))
         key_up = false;
     if (mouse_up && usb_mouse(0, 0, 0, 0))
         mouse_up = false;
-    if (state.owner && (key_up || mouse_up) && now - releasing_since > 80)
-        control_stop("USB STALL");
-}
-
-void control_grant(uint32_t ticket)
-{
-    if (!ready || !state.pending || state.ticket != ticket || !ticket)
-        return;
-    state.owner = state.pending;
-    state.pending = NONE;
-    state.since = last_ping = now_ms();
-    state.reason = "ACTIVE";
-    seq = 0;
 }
 
 static bool number(const char *s, int64_t lo, int64_t hi, int64_t *out)
@@ -122,14 +103,15 @@ void control_command(source_t src, char *line, char out[192])
     {
         char ip[20];
         wireless_status(ip);
-        snprintf(out, 192, "BOX2 1 %lld %s %s %" PRIu32 " %s %s\n", (long long)now,
-                 source_name(state.owner), source_name(state.pending),
-                 src == state.owner || src == state.pending ? state.ticket : 0, ip, state.reason);
+        // Preserve the v1 status layout. There is no pending approval.
+        snprintf(out, 192, "BOX2 1 %lld %s NONE %" PRIu32 " %s %s\n", (long long)now,
+                 source_name(state.owner), src == state.owner ? session_id : 0, ip, state.reason);
         return;
     }
     if (n == 1 && !strcmp(v[0], "STOP"))
     {
-        control_lost(src);
+        if (src == state.owner)
+            control_stop("STOPPED");
         strcpy(out, "OK\n");
         return;
     }
@@ -138,28 +120,33 @@ void control_command(source_t src, char *line, char out[192])
         strcpy(out, "ERR disabled\n");
         return;
     }
-    if (n == 1 && !strcmp(v[0], "CLAIM"))
+    if (n == 1 && (!strcmp(v[0], "OPEN") || !strcmp(v[0], "CLAIM")))
     {
-        if (state.owner || state.pending || key_up || mouse_up)
+        if (state.owner)
         {
             strcpy(out, "ERR busy\n");
             return;
         }
-        state = (control_view_t){
-            .ticket = esp_random() | 1U, .pending = src, .since = now, .reason = "HOLD L"};
-        snprintf(out, 192, "WAIT %" PRIu32 "\n", state.ticket);
+        state = (control_view_t){.owner = src, .reason = "ACTIVE"};
+        session_id = esp_random() | 1U;
+        seq = 0;
+        // Older controllers expect WAIT followed by STATUS. Both commands
+        // open the session immediately, without waiting for a button press.
+        snprintf(out, 192, "%s %" PRIu32 "\n", !strcmp(v[0], "CLAIM") ? "WAIT" : "OK", session_id);
         return;
     }
     if (src != state.owner)
     {
-        strcpy(out, "ERR locked\n");
+        strcpy(out, "ERR session\n");
         return;
     }
     int64_t a[16] = {0};
     if (n < 4 || !number(v[1], 1, UINT32_MAX, &a[1]) || !number(v[2], 1, UINT32_MAX, &a[2]) ||
         !number(v[3], 0, INT64_MAX, &a[3]))
         return;
-    if (a[1] != state.ticket || a[3] < now || a[3] > now + 500 || a[2] < seq || a[2] > seq + 1ULL)
+    // The source, session and sequence keep the two transports from mixing
+    // reports. New controllers send 0 in the legacy deadline field.
+    if (a[1] != session_id || (a[3] && a[3] < now) || a[2] < seq || a[2] > seq + 1ULL)
     {
         strcpy(out, "ERR stale\n");
         return;
@@ -172,17 +159,16 @@ void control_command(source_t src, char *line, char out[192])
     bool sent = true;
     if (n == 4 && !strcmp(v[0], "PING"))
     {
-        last_ping = now;
+        // Optional for v1 clients. Idle connections have no heartbeat deadline.
     }
     else if (n == 4 && !strcmp(v[0], "RELEASE"))
     {
         key_until = mouse_until = 0;
         key_up = mouse_up = true;
-        releasing_since = now;
     }
     else if (n >= 6 && n <= 12 && !strcmp(v[0], "K"))
     {
-        if (!number(v[4], 1, 2000, &a[4]) || !number(v[5], 0, 255, &a[5]))
+        if (!number(v[4], 1, UINT32_MAX, &a[4]) || !number(v[5], 0, 255, &a[5]))
             return;
         uint8_t keys[6] = {0};
         for (int i = 6; i < n; i++)
@@ -197,7 +183,7 @@ void control_command(source_t src, char *line, char out[192])
     }
     else if (n == 9 && !strcmp(v[0], "M"))
     {
-        if (!number(v[4], 1, 2000, &a[4]) || !number(v[5], 0, 7, &a[5]))
+        if (!number(v[4], 1, UINT32_MAX, &a[4]) || !number(v[5], 0, 7, &a[5]))
             return;
         for (int i = 6; i < 9; i++)
             if (!number(v[i], -127, 127, &a[i]))

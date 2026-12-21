@@ -1,5 +1,7 @@
 #include "usb.h"
+#include "box2_audio.h"
 #include "control.h"
+#include "microphone.h"
 #include "esp_mac.h"
 #include "hal/usb_serial_jtag_ll.h"
 #include "tinyusb.h"
@@ -14,21 +16,52 @@
 enum
 {
     KEYBOARD = 1,
-    MOUSE = 2
+    MOUSE = 2,
+    MIC_CONTROL = 3,
+    MIC_STREAM = 4,
+    MIC_CLOCK = 1,
+    MIC_INPUT = 2,
+    MIC_OUTPUT = 3,
+    MIC_DESCRIPTOR_LEN = TUD_AUDIO20_MIC_ONE_CH_DESC_LEN - TUD_AUDIO20_DESC_FEATURE_UNIT_LEN(1),
+    CONFIG_LEN = TUD_CONFIG_DESC_LEN + TUD_CDC_DESC_LEN + TUD_HID_DESC_LEN + MIC_DESCRIPTOR_LEN,
 };
 static const uint8_t reports[] = {TUD_HID_REPORT_DESC_KEYBOARD(HID_REPORT_ID(KEYBOARD)),
                                   TUD_HID_REPORT_DESC_MOUSE(HID_REPORT_ID(MOUSE))};
-// CDC needs two interfaces. Sharing the HID endpoint keeps within the S3 IN budget.
+// The S3 has four non-control IN endpoints. Keep the CDC and HID addresses
+// stable and use the last endpoint for asynchronous, capture-only UAC2.
 static const uint8_t config[] = {
-    TUD_CONFIG_DESCRIPTOR(1, 3, 0, TUD_CONFIG_DESC_LEN + TUD_CDC_DESC_LEN + TUD_HID_DESC_LEN, 0,
-                          500),
+    TUD_CONFIG_DESCRIPTOR(1, 5, 0, CONFIG_LEN, 0, 500),
     TUD_CDC_DESCRIPTOR(0, 4, 0x81, 8, 0x02, 0x82, 64),
     TUD_HID_DESCRIPTOR(2, 5, HID_ITF_PROTOCOL_NONE, sizeof(reports), 0x83, 16, 2),
+    TUD_AUDIO20_DESC_IAD(MIC_CONTROL, 2, 6),
+    TUD_AUDIO20_DESC_STD_AC(MIC_CONTROL, 0, 6),
+    TUD_AUDIO20_DESC_CS_AC(0x0200, AUDIO20_FUNC_MICROPHONE,
+                           TUD_AUDIO20_DESC_CLK_SRC_LEN + TUD_AUDIO20_DESC_INPUT_TERM_LEN +
+                               TUD_AUDIO20_DESC_OUTPUT_TERM_LEN, 0),
+    TUD_AUDIO20_DESC_CLK_SRC(MIC_CLOCK, AUDIO20_CLOCK_SOURCE_ATT_INT_FIX_CLK,
+                             AUDIO20_CTRL_R << AUDIO20_CLOCK_SOURCE_CTRL_CLK_FRQ_POS, 0, 0),
+    TUD_AUDIO20_DESC_INPUT_TERM(MIC_INPUT, AUDIO_TERM_TYPE_IN_GENERIC_MIC, 0, MIC_CLOCK,
+                                1, AUDIO20_CHANNEL_CONFIG_NON_PREDEFINED, 0, 0, 6),
+    TUD_AUDIO20_DESC_OUTPUT_TERM(MIC_OUTPUT, AUDIO_TERM_TYPE_USB_STREAMING, 0, MIC_INPUT,
+                                 MIC_CLOCK, 0, 0),
+    TUD_AUDIO20_DESC_STD_AS_INT(MIC_STREAM, 0, 0, 0),
+    TUD_AUDIO20_DESC_STD_AS_INT(MIC_STREAM, 1, 1, 0),
+    TUD_AUDIO20_DESC_CS_AS_INT(MIC_OUTPUT, 0, AUDIO20_FORMAT_TYPE_I, AUDIO20_DATA_FORMAT_TYPE_I_PCM,
+                               1, AUDIO20_CHANNEL_CONFIG_NON_PREDEFINED, 0),
+    TUD_AUDIO20_DESC_TYPE_I_FORMAT(2, 16),
+    TUD_AUDIO20_DESC_STD_AS_ISO_EP(
+        0x84, (uint8_t)TUSB_XFER_ISOCHRONOUS | (uint8_t)TUSB_ISO_EP_ATT_ASYNCHRONOUS,
+        CFG_TUD_AUDIO_FUNC_1_EP_IN_SZ_MAX, 1),
+    TUD_AUDIO20_DESC_CS_AS_ISO_EP(AUDIO20_CS_AS_ISO_DATA_EP_ATT_NON_MAX_PACKETS_OK, 0, 0, 0),
 };
+_Static_assert(sizeof(config) == CONFIG_LEN, "USB configuration length");
+_Static_assert(CFG_TUD_AUDIO_FUNC_1_EP_IN_SZ_MAX == (BOX2_AUDIO_SAMPLE_RATE / 1000 + 1) * 2,
+               "Allow one extra 16-bit sample per USB frame for clock drift");
 static char serial[20];
-static const char *strings[] = {"\x09\x04", "BOX2",         "BOX2 Controller",
-                                serial,     "BOX2 Control", "BOX2 Keyboard and Mouse"};
+static const char *strings[] = {"\x09\x04", "BOX2", "BOX2 Controller", serial, "BOX2 Control",
+                                "BOX2 Keyboard and Mouse", "BOX2 Microphone"};
 static atomic_bool interrupted, closed;
+static bool mic_selected;
 static bool installed;
 static char rx[160];
 static size_t used;
@@ -70,9 +103,53 @@ void tud_cdc_line_state_cb(uint8_t itf, bool dtr, bool rts)
     if (!dtr)
         closed = true;
 }
+
+bool tud_audio_get_req_entity_cb(uint8_t rhport, const tusb_control_request_t *req)
+{
+    if (req->wIndex != ((MIC_CLOCK << 8) | MIC_CONTROL) ||
+        req->wValue != (AUDIO20_CS_CTRL_SAM_FREQ << 8))
+        return false;
+    // The TinyUSB helper also passes the clock frequency to IN flow control.
+    if (req->bRequest == AUDIO20_CS_REQ_CUR)
+    {
+        audio20_control_cur_4_t rate = {.bCur = BOX2_AUDIO_SAMPLE_RATE};
+        return tud_audio_buffer_and_schedule_control_xfer(rhport, req, &rate, sizeof(rate));
+    }
+    if (req->bRequest == AUDIO20_CS_REQ_RANGE)
+    {
+        audio20_control_range_4_n_t(1) range = {
+            .wNumSubRanges = 1,
+            .subrange = {{.bMin = BOX2_AUDIO_SAMPLE_RATE, .bMax = BOX2_AUDIO_SAMPLE_RATE, .bRes = 0}},
+        };
+        return tud_audio_buffer_and_schedule_control_xfer(rhport, req, &range, sizeof(range));
+    }
+    return false;
+}
+
+bool tud_audio_set_itf_cb(uint8_t rhport, const tusb_control_request_t *req)
+{
+    if (req->wIndex != MIC_STREAM)
+        return req->wIndex == MIC_CONTROL && req->wValue == 0;
+    mic_selected = req->wValue == 1;
+    microphone_stream(mic_selected);
+    return req->wValue <= 1;
+}
+
 static void on_usb(tinyusb_event_t *event, void *arg)
 {
     interrupted = true;
+    // Resume may keep the selected alternate setting without SET_INTERFACE.
+    if (event->id == TINYUSB_EVENT_ATTACHED || event->id == TINYUSB_EVENT_DETACHED)
+        mic_selected = false;
+#ifdef CONFIG_TINYUSB_SUSPEND_CALLBACK
+    if (event->id == TINYUSB_EVENT_SUSPENDED)
+    {
+        microphone_stream(false);
+        tud_audio_clear_ep_in_ff();
+        return;
+    }
+#endif
+    microphone_stream(mic_selected && tud_ready());
 }
 esp_err_t usb_start(void)
 {
@@ -87,6 +164,7 @@ esp_err_t usb_start(void)
     cfg.descriptor.string_count = sizeof(strings) / sizeof(strings[0]);
     cfg.descriptor.full_speed_config = config;
     cfg.event_cb = on_usb;
+    microphone_init();
     e = tinyusb_driver_install(&cfg);
     installed = e == ESP_OK;
     return e;
@@ -184,6 +262,7 @@ void usb_shutdown(void)
         vTaskDelay(pdMS_TO_TICKS(2));
     }
     tud_disconnect();
+    microphone_shutdown();
     vTaskDelay(pdMS_TO_TICKS(180));
     tinyusb_driver_uninstall();
     installed = false;

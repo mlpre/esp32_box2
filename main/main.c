@@ -15,7 +15,6 @@
 static RTC_NOINIT_ATTR uint32_t next_boot;
 static bool hid, display, info;
 static board_state_t board;
-static uint32_t shown;
 static int countdown = -1;
 
 static void leave_mode(bool target_hid, bool shutdown)
@@ -34,26 +33,14 @@ static void leave_mode(bool target_hid, bool shutdown)
 static bool waiting = true;
 static uint8_t candidate, keys;
 static int64_t changed, pressed;
-static uint32_t approval;
 
 static void check_buttons(int64_t now)
 {
-    if (board.keys != candidate)
+    uint8_t buttons = board.keys & (KEY_Q | KEY_M | KEY_R);
+    if (buttons != candidate)
     {
         changed = now;
-        candidate = board.keys;
-        // Stop on first edge, without waiting for release or for the display.
-        control_view_t view = control_view();
-        approval = candidate == KEY_L && view.pending && view.ticket == shown ? shown : 0;
-        if ((candidate & KEY_L) && view.owner)
-        {
-            control_stop("LOCAL STOP");
-            // An emergency stop must never also approve a new request.
-            waiting = true;
-            approval = 0;
-        }
-        if (candidate & (KEY_Q | KEY_M))
-            control_stop("LOCKED");
+        candidate = buttons;
         return;
     }
     if (now - changed < 30)
@@ -80,15 +67,12 @@ static void check_buttons(int64_t now)
             if (previous == KEY_R)
                 info = !info;
             countdown = -1;
-            approval = 0;
             return;
         }
         if (previous || (keys & (keys - 1)))
         {
             waiting = true;
-            approval = 0;
             countdown = -1;
-            control_stop("LOCKED");
             return;
         }
         pressed = now;
@@ -97,12 +81,6 @@ static void check_buttons(int64_t now)
     }
     if (keys == KEY_M)
         countdown = (now - pressed >= 3000) ? 0 : 3 - (now - pressed) / 1000;
-    if (keys == KEY_L && approval && now - pressed >= 1000)
-    {
-        if (approval == shown)
-            control_grant(approval);
-        approval = 0;
-    }
 }
 
 void app_main(void)
@@ -144,7 +122,6 @@ void app_main(void)
             else
             {
                 waiting = true;
-                approval = 0;
                 countdown = -1;
                 control_stop("IO FAULT");
                 sample = now + 200;
@@ -167,8 +144,6 @@ void app_main(void)
         {
             refresh = now + 200;
             display = screen_draw(&board, hid, info, countdown, waiting);
-            control_view_t s = control_view();
-            shown = display && s.pending ? s.ticket : 0;
             if (!display)
                 control_stop("LCD FAULT");
         }
