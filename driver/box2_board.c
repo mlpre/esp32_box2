@@ -15,7 +15,6 @@ static const char *TAG = "box2_board";
 static i2c_master_bus_handle_t s_i2c_bus;
 static i2c_master_dev_handle_t s_tca9555;
 static adc_oneshot_unit_handle_t s_adc;
-static uint16_t outputs = BOX2_XIO_SAFE_OUTPUTS;
 static esp_err_t tca_write_u16(uint8_t reg, uint16_t value)
 {
     const uint8_t data[] = {reg, (uint8_t)value, (uint8_t)(value >> 8)};
@@ -138,7 +137,14 @@ esp_err_t box2_board_init(void)
     return ESP_OK;
 }
 
-// The main task owns the expander. Never rewrite its output latches during ADC sampling.
+// Playback only changes the amplifier latch. Battery sampling uses the direction
+// registers and relies on CHG_CTRL's output latch staying low.
+esp_err_t board_speaker_enable(bool enable)
+{
+    return tca_write_u16(TCA9555_REG_OUTPUT0,
+                         BOX2_XIO_SAFE_OUTPUTS | (enable ? BOX2_XIO_SPK_EN : 0));
+}
+
 esp_err_t board_poll(board_state_t *s)
 {
     uint16_t raw;
@@ -188,8 +194,7 @@ void board_power_off(void)
     // Called with keys released. CHG_CTRL's output latch has been low since boot.
     tca_write_u16(TCA9555_REG_CONFIG0, BOX2_XIO_INPUT_MASK & ~BOX2_XIO_CHG_CTRL);
     vTaskDelay(pdMS_TO_TICKS(100));
-    outputs &= ~(BOX2_XIO_SYS_POW | BOX2_XIO_SPK_EN);
-    tca_write_u16(TCA9555_REG_OUTPUT0, outputs);
+    tca_write_u16(TCA9555_REG_OUTPUT0, BOX2_XIO_SAFE_OUTPUTS & ~BOX2_XIO_SYS_POW);
     vTaskDelay(pdMS_TO_TICKS(500));
     // Some revisions remain powered on USB. Restore charger operation before sleeping.
     tca_write_u16(TCA9555_REG_CONFIG0, BOX2_XIO_INPUT_MASK);

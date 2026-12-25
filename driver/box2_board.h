@@ -21,5 +21,6 @@ typedef struct
 
 esp_err_t box2_board_init(void);
 esp_err_t board_poll(board_state_t *state);
+esp_err_t board_speaker_enable(bool enable);
 void board_power_off(void);
 void board_check_wake(void);

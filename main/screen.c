@@ -1,6 +1,6 @@
 #include "screen.h"
 #include "control.h"
-#include "microphone.h"
+#include "usb_audio.h"
 #include "wireless.h"
 #include "usb.h"
 #include "box2_lcd.h"
@@ -187,6 +187,13 @@ static void button(int x, int y, const char *key, const char *name, uint32_t col
     draw(x + 31, y, name, false, color, BG);
 }
 
+static void audio_row(int i, const char *name, usb_audio_stream_t stream)
+{
+    usb_audio_state_t state = usb_audio_state(stream);
+    row(i, name, state == AUDIO_ACTIVE ? "使用中" : state == AUDIO_IDLE ? "待机" : "设备异常",
+        state == AUDIO_ACTIVE ? TEAL : state == AUDIO_IDLE ? MUTED : RED);
+}
+
 static const char *network_label(const char *status)
 {
     if (!strcmp(status, "OFF"))
@@ -235,7 +242,8 @@ enum page
 };
 
 // Translation is display-only: serial diagnostics and the host protocol keep their stable tokens.
-bool screen_draw(const board_state_t *b, bool hid, bool info, int countdown, bool waiting)
+bool screen_draw(const board_state_t *b, bool hid, bool info, int countdown, bool waiting,
+                 bool motion_ready)
 {
     if (!frame)
     {
@@ -298,7 +306,7 @@ bool screen_draw(const board_state_t *b, bool hid, bool info, int countdown, boo
     draw(14, 95, subtitle, false, MUTED, BG);
 
     rounded(12, 113, 216, 121, 10, PANEL);
-    row_height = hid ? 24 : 30;
+    row_height = hid ? 20 : 30;
     if (p == HOTSPOT)
     {
         row(0, "热点名称", hotspot_name(), TEXT);
@@ -341,9 +349,8 @@ bool screen_draw(const board_state_t *b, bool hid, bool info, int countdown, boo
     }
     if (hid)
     {
-        microphone_state_t mic = microphone_state();
-        row(4, "USB MIC", mic == MIC_ACTIVE ? "使用中" : mic == MIC_IDLE ? "待机" : "设备异常",
-            mic == MIC_ACTIVE ? TEAL : mic == MIC_IDLE ? MUTED : RED);
+        audio_row(4, "USB MIC", USB_MIC);
+        audio_row(5, "USB SPK", USB_SPEAKER);
     }
     if (countdown >= 0)
     {
@@ -355,6 +362,7 @@ bool screen_draw(const board_state_t *b, bool hid, bool info, int countdown, boo
     else
     {
         button(14, 262, "Q", hid ? "切到串口" : "切到键鼠", accent);
+        right(222, 262, motion_ready ? "移动亮屏" : "感应异常", motion_ready ? MUTED : AMBER, BG);
         button(14, 297, "M", "长按关机", MUTED);
         button(127, 297, "R", info ? "返回主页" : hid ? "热点信息" : "设备信息", MUTED);
     }
